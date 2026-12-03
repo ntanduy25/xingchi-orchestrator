@@ -13,7 +13,7 @@ Plugin cho **Google Antigravity** (App, CLI, IDE) tích hợp model **`gpt-6.1-s
 ## Tính năng chính
 
 - **Skill `/xingchi-orchestrator`**:
-  - Phân tích read-only & lập kế hoạch trước khi sửa code.
+  - Phân tích read-only & lập kế hoạch **chi tiết theo từng bước** (file & symbol mục tiêu, signature, contract dữ liệu, edge case, ràng buộc ngoài phạm vi, lệnh kiểm thử) trước khi giao `gpt-6.1-sol` thực thi.
   - Mặc định chạy `gpt-6.1-sol` ở mức độ suy nghĩ **`ultra`** (`reasoning_effort="ultra"` / `--effort ultra`, với timeout mặc định `300`s mỗi attempt) trừ khi người dùng chỉ định mức khác (`low` | `medium` | `high` | `xhigh` | `max`).
   - **Mandatory Security Gate**: Kiểm duyệt rò rỉ thông tin nhạy cảm (`XINGCHI_API_KEY`, `.env`, token, credentials, private key) và thao tác rủi ro trước khi gửi ra `api.xingchiapi.com`; trên Windows **không tự động cấp `sandbox="full-access"`** cho tác vụ nhạy cảm/bảo mật.
   - **Tự kết nối lại & khôi phục an toàn**: Tự retry khi gặp `transient_network_error` (mất kết nối, timeout, stream đứt, HTTP 429/5xx) với exponential backoff + jitter và ping `/v1/models`; kiểm tra `git status` / `git diff` trước khi tiếp nối file đang sửa dở.

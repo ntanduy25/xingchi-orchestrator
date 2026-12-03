@@ -14,21 +14,27 @@ Replicates Antigravity's **Orchestrator** workflow: the **currently selected pri
 
 ## Role Split
 
-- **Planner, Security Gatekeeper & Verifier (Active Antigravity Model)**: Explores the codebase read-only, clarifies requirements, drafts the plan, enforces the mandatory Security Gate before any dispatch, handles connection recovery and logic re-planning, reviews diffs, and runs final verification.
-- **Executor (`gpt-6.1-sol` via XingChi)**: Implements scoped edits or generates patches strictly according to the plan, running at **`reasoning_effort="ultra"`** (`--effort ultra`) by default unless explicitly overridden by the user.
+- **Planner, Security Gatekeeper & Verifier (Active Antigravity Model)**: Explores the codebase read-only, resolves ambiguities, drafts a **detailed, execution-ready implementation plan**, enforces the mandatory Security Gate before any dispatch, handles connection recovery and logic re-planning, reviews diffs, and runs final verification.
+- **Executor (`gpt-6.1-sol` via XingChi)**: Implements scoped edits or generates patches strictly following the detailed plan, running at **`reasoning_effort="ultra"`** (`--effort ultra`) by default unless explicitly overridden by the user.
 
 ## Workflow
 
-### Phase 1 — Read-Only Analysis & Planning (Active Antigravity Model)
+### Phase 1 — Read-Only Analysis & Detailed Planning (Active Antigravity Model)
 
-1. Explore relevant files and symbols first (`rg`, `read_file`). Do not modify files yet.
+1. Explore all relevant files, symbols, call sites, types/interfaces, existing helpers, and tests first (`rg`, `read_file`). Do not modify files yet.
 2. **If the request is purely a question or explanation** requiring no edits, answer directly (or consult `xingchi_ask` in `read-only` mode with `reasoning_effort="ultra"` after passing the Security Gate) and skip Phases 2–3.
-3. **If file edits are required**, draft a concise implementation plan before invoking `gpt-6.1-sol`:
-   - **Target files**: exact paths to create or modify inside the repository
-   - **Specification**: concrete behavior, signatures, edge cases, and repo conventions
-   - **Out of scope**: files/directories `gpt-6.1-sol` must not modify
-   - **Re-plan triggers**: logic errors or ambiguity requiring return of control to the active Antigravity model
-   - **Verification plan**: exact commands/tests to run after execution
+3. **If requirements or architectural choices are ambiguous**, clarify with the user before drafting the execution plan so `gpt-6.1-sol` never guesses.
+4. **Draft a detailed, execution-ready implementation plan** before invoking `gpt-6.1-sol` (never send a vague summary):
+   - **Objective & Out of Scope**: exact goal, verified assumptions, and explicit files/directories/behaviors `gpt-6.1-sol` must **not** modify.
+   - **Target Files & Symbol Map**: exact paths to create or modify and the specific functions, classes, interfaces, or config keys involved in each file.
+   - **Step-by-Step Implementation Specification** (ordered by dependency):
+     - Concrete steps (`Step 1`, `Step 2`, ...) showing which file(s) and symbol(s) each step changes.
+     - Exact function/method signatures, input/output contracts, state/data flow, error handling, edge cases, and existing repo helpers/patterns to reuse.
+     - Explicit invariants to preserve (backward compatibility, public APIs, unrelated comments/behavior).
+   - **Dispatch Granularity**: decide whether to send all steps in one scoped dispatch or split into sequential dispatches (verifying Step N's diff before dispatching Step N+1 for complex multi-file work).
+   - **Re-plan Triggers**: concrete conditions (e.g., missing symbol, interface mismatch, broken test assumption, unexpected side effect) requiring `gpt-6.1-sol` to stop and return control to the active Antigravity model rather than improvising.
+   - **Verification Plan**: exact build, lint, typecheck, and test commands (plus expected assertions/outcomes) to run after execution.
+5. Share a concise summary of the detailed plan with the user (and ask for confirmation first if the change is high-risk, breaking, or involves major architectural decisions).
 
 ### Mandatory Security Gate (Before Every Phase 2 Dispatch)
 
@@ -53,7 +59,7 @@ Invoke `gpt-6.1-sol` via `call_mcp_tool` (`xingchi_gpt` / `xingchi_ask`), or fal
 - **Execution modes (subject to the Security Gate above)**:
   - **Direct file execution (routine non-sensitive edits):** Pass `workdir="<repo_root>"`, `model="gpt-6.1-sol"`, `reasoning_effort="ultra"`, and on Windows `sandbox="full-access"` (or `"workspace-write"` on macOS/Linux; on Windows, native `workspace-write` fails with `access denied` unless Windows Sandbox ACLs were initialized).
   - **Patch-only mode (security-sensitive or cautious edits):** Pass `sandbox="read-only"` and `reasoning_effort="ultra"`, have `gpt-6.1-sol` return exact diffs/code, then review and apply them with `edit_file` / `write_file`.
-- **Prompt guardrails**: Every dispatch must specify exact target files, conventions from Phase 1, and instruct `gpt-6.1-sol`: *"Modify ONLY the listed files. Never read .env/secrets or run destructive git/system commands. Report modified files, checks run, and any blockers."*
+- **Prompt guardrails**: Every dispatch must pass the **full detailed Phase 1 specification** (exact target files/symbols, step-by-step changes, signatures, edge cases, invariants, repo conventions, and verification checks — never a high-level one-liner) and instruct `gpt-6.1-sol`: *"Follow the exact step-by-step plan. Modify ONLY the listed files. Never read .env/secrets or run destructive git/system commands. If any assumption, file path, or interface does not match the plan, stop immediately instead of guessing. Report modified files, checks run, and any blockers."*
 - **Automatic retry & error classification**: `xingchi.py` / `xingchi_mcp.py` automatically retries `transient_network_error` (disconnect, timeout, reset, incomplete stream, HTTP 429/5xx) up to 3 times with exponential backoff + jitter, fresh HTTPS connections, and `/v1/models` health ping.
 
 ### Phase 3 — Connection Recovery vs. Logic Re-Planning
