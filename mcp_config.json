@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "gpt": {
+      "command": "python",
+      "args": ["${PLUGIN_ROOT}/skills/xingchi-api/scripts/xingchi_mcp.py"],
+      "env": {
+        "XINGCHI_CODEX_HOME": "${PLUGIN_DATA}/codex_home"
+      },
+      "timeoutSeconds": 600
+    }
+  }
+}
