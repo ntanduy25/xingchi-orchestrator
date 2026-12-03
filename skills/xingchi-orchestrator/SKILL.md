@@ -1,85 +1,83 @@
 ---
 name: xingchi-orchestrator
 description: >-
-  Orchestrate multi-step coding tasks by pairing the currently active primary
-  model in Antigravity (Planner, Security Gatekeeper & Verifier) with
-  gpt-6.1-sol via XingChi (Executor). Trigger when the user asks Antigravity's
-  active model to analyze, plan, and delegate file edits or implementation to
+  Token-efficient Thin-Orchestrator workflow pairing the currently active
+  primary model in Antigravity (Thin Approver, Security Gatekeeper & Final
+  Sign-Off) with gpt-6.1-sol via XingChi (Heavy Explorer, Plan Drafter,
+  Executor, Self-Tester & Diff Reviewer at ultra effort). Trigger when the user
+  asks Antigravity's active model to orchestrate/delegate coding tasks to
   gpt-6.1-sol (XingChi), or invokes /xingchi-orchestrator.
 ---
 
-# XingChi Orchestrator (`Active Antigravity Model` + `gpt-6.1-sol Executor`)
+# XingChi Thin-Orchestrator (`Thin Antigravity Gatekeeper` + `Heavy gpt-6.1-sol Worker`)
 
-Replicates Antigravity's **Orchestrator** workflow: the **currently selected primary model in Antigravity** (model chủ của phiên làm việc hiện tại) acts as Architect, Security Gatekeeper, Diff Reviewer, and Final Verifier, while **`gpt-6.1-sol`** (via MCP `xingchi_ask` / CLI `xingchi.py`) serves as the default Executor with default reasoning effort **`ultra`**.
+Minimizes Antigravity token usage by keeping the **currently selected primary model in Antigravity** thin (plan approver, Security Gatekeeper, recovery coordinator, final sign-off) while offloading heavy codebase reading, detailed plan drafting, implementation, self-testing/fixing, and diff review to **`gpt-6.1-sol`** (via MCP `xingchi_ask` / `xingchi_review` or CLI `xingchi.py`) at default reasoning effort **`ultra`**.
 
-## Role Split
+## Role Split & Token Budget Principle
 
-- **Planner, Security Gatekeeper & Verifier (Active Antigravity Model)**: Explores the codebase read-only, resolves ambiguities, drafts a **detailed, execution-ready implementation plan**, enforces the mandatory Security Gate before any dispatch, handles connection recovery and logic re-planning, reviews diffs, and runs final verification.
-- **Executor (`gpt-6.1-sol` via XingChi)**: Implements scoped edits or generates patches strictly following the detailed plan, running at **`reasoning_effort="ultra"`** (`--effort ultra`) by default unless explicitly overridden by the user.
+- **Thin Gatekeeper & Approver (Active Antigravity Model)**:
+  - **Do NOT bulk-read the codebase or full diffs into Antigravity's context.** Keep Antigravity's context small and high-signal.
+  - Clarifies ambiguous user intent, enforces the Mandatory Security Gate, reviews/approves XingChi's compact plan, manages connection recovery & re-planning, checks compact git/test status, and reports final results.
+- **Heavy Worker (`gpt-6.1-sol` via XingChi, default `reasoning_effort="ultra"`)**:
+  - Explores the repo directly inside `workdir` (`read-only`), drafts the detailed step-by-step plan, implements changes, runs build/lint/test commands and self-fixes failures in one cohesive loop, and runs `xingchi_review` on the final diff.
+  - Always returns **compact structured output** (no raw file dumps or huge logs) so Antigravity's context stays lean across turns.
 
 ## Workflow
 
-### Phase 1 — Read-Only Analysis & Detailed Planning (Active Antigravity Model)
+### Phase 0 — Intent Triage & Pre-Dispatch Safety (Active Antigravity Model — Thin)
 
-1. Explore all relevant files, symbols, call sites, types/interfaces, existing helpers, and tests first (`rg`, `read_file`). Do not modify files yet.
-2. **If the request is purely a question or explanation** requiring no edits, answer directly (or consult `xingchi_ask` in `read-only` mode with `reasoning_effort="ultra"` after passing the Security Gate) and skip Phases 2–3.
-3. **If requirements or architectural choices are ambiguous**, clarify with the user before drafting the execution plan so `gpt-6.1-sol` never guesses.
-4. **Draft a detailed, execution-ready implementation plan** before invoking `gpt-6.1-sol` (never send a vague summary):
-   - **Objective & Out of Scope**: exact goal, verified assumptions, and explicit files/directories/behaviors `gpt-6.1-sol` must **not** modify.
-   - **Target Files & Symbol Map**: exact paths to create or modify and the specific functions, classes, interfaces, or config keys involved in each file.
-   - **Step-by-Step Implementation Specification** (ordered by dependency):
-     - Concrete steps (`Step 1`, `Step 2`, ...) showing which file(s) and symbol(s) each step changes.
-     - Exact function/method signatures, input/output contracts, state/data flow, error handling, edge cases, and existing repo helpers/patterns to reuse.
-     - Explicit invariants to preserve (backward compatibility, public APIs, unrelated comments/behavior).
-   - **Dispatch Granularity**: decide whether to send all steps in one scoped dispatch or split into sequential dispatches (verifying Step N's diff before dispatching Step N+1 for complex multi-file work).
-   - **Re-plan Triggers**: concrete conditions (e.g., missing symbol, interface mismatch, broken test assumption, unexpected side effect) requiring `gpt-6.1-sol` to stop and return control to the active Antigravity model rather than improvising.
-   - **Verification Plan**: exact build, lint, typecheck, and test commands (plus expected assertions/outcomes) to run after execution.
-5. Share a concise summary of the detailed plan with the user (and ask for confirmation first if the change is high-risk, breaking, or involves major architectural decisions).
+1. Clarify ambiguous requirements with the user first so `gpt-6.1-sol` never guesses.
+2. **Do NOT bulk-read repo files** in Antigravity (at most confirm `workdir` or inspect 1–2 tiny files if strictly needed to verify scope or secret boundaries).
+3. Apply **Security Gate — Prompt Hygiene** before every XingChi call:
+   - Never paste `XINGCHI_API_KEY`, `.env` / `.env.*`, API keys, bearer/OAuth/JWT tokens, credentials, private keys (`*.pem`, `*.key`), or private internal data into prompts.
+   - Explicitly forbid `gpt-6.1-sol` from reading `.env*`, credential stores, or printing secret environment variables.
+4. **If the request is purely a question or explanation** requiring no edits, dispatch a single `xingchi_ask` (`sandbox="read-only"`, `reasoning_effort="ultra"`) to inspect `workdir` and return a concise answer, then respond to the user and skip Phases 1–4.
 
-### Mandatory Security Gate (Before Every Phase 2 Dispatch)
+### Phase 1 — Repo Exploration & Detailed Plan Drafting (`gpt-6.1-sol`, `read-only`, `ultra`)
 
-Before sending ANY prompt, code snippet, command, or file-edit task to `gpt-6.1-sol` (`api.xingchiapi.com`), the **active Antigravity model** must inspect and verify the payload and planned actions:
+Dispatch `xingchi_ask` with `workdir="<repo_root>"`, `model="gpt-6.1-sol"`, `sandbox="read-only"`, `reasoning_effort="ultra"`, `response_mode="plan"` (or fall back to [xingchi.py](../xingchi-api/scripts/xingchi.py) `--sandbox read-only --effort ultra --mode plan` if MCP is unavailable or cached MCP schema lacks `sandbox`/`ultra`/`response_mode`).
 
-1. **Sensitive data leakage check**:
-   - Ensure no secrets or private internal data are pasted into the prompt or exposed to `gpt-6.1-sol`: `XINGCHI_API_KEY`, `.env` / `.env.*`, API keys, bearer/OAuth/JWT tokens, credentials, private keys (`*.pem`, `*.key`), or sensitive internal data.
-   - Explicitly forbid `gpt-6.1-sol` from reading `.env`, credential stores, or printing secret environment variables.
-2. **Risky system operation check**:
-   - Check whether the task touches files outside the repository, deletes/overwrites critical files, runs dangerous shell commands (e.g., `rm -rf`, `Remove-Item -Recurse`, `git reset --hard`, `git push`, system/registry edits, untrusted script downloads), or modifies authentication, authorization, permissions, firewall, sandbox, or security configuration.
-3. **Windows `full-access` restriction**:
-   - **NEVER automatically grant `sandbox="full-access"`** to tasks involving security-sensitive logic, credentials/auth/permissions, security configs, or risky system operations.
-   - If any security factor or risk is detected, either:
-     - Run with **`sandbox="read-only"`** so `gpt-6.1-sol` only returns a proposed patch/diff, which the **active Antigravity model** verifies and applies itself via `edit_file` / `write_file`, **OR**
-     - Ask the **user directly for explicit confirmation** before permitting `sandbox="full-access"`.
+Codex enforces the strict JSON `plan` schema (`objective`, `out_of_scope`, `target_files`, `steps`, `security_flags`, `verification_commands`, `open_questions`) so output stays compact and machine-structured without raw file dumps. Instruct `gpt-6.1-sol` to explore all relevant files, symbols, call sites, types/interfaces, existing helpers, and tests directly in `workdir` and populate every field concretely (including exact signatures, data contracts, edge cases, and invariants inside `steps`).
 
-### Phase 2 — Scoped Dispatch & Connection Resilience (Executor)
+*(Fast-path: for trivial 1-file, non-sensitive edits where the user already named the exact file and exact change, Antigravity may skip Phase 1 and proceed directly to Phase 2 Security Gate → Phase 3.)*
 
-Invoke `gpt-6.1-sol` via `call_mcp_tool` (`xingchi_gpt` / `xingchi_ask`), or fall back to [xingchi.py](../xingchi-api/scripts/xingchi.py) via `run_command` if MCP is unavailable or if the active session's cached MCP tool schema lacks `sandbox` or `reasoning_effort="ultra"`.
+### Phase 2 — Plan Approval & Mandatory Security Gate (Active Antigravity Model — Thin)
 
-- **Default reasoning effort (`ultra`):** Always pass `reasoning_effort="ultra"` (CLI `--effort ultra`) by default for every `gpt-6.1-sol` invocation under `/xingchi-orchestrator` (`xingchi_ask`, `xingchi_review`, and `xingchi.py`), unless the user explicitly asks for another level (`low`, `medium`, `high`, `xhigh`, or `max`). Omit `timeout` to use the `300`s deep-reasoning per-attempt default (or set `timeout` up to `600`s for heavy multi-file tasks).
-- **Execution modes (subject to the Security Gate above)**:
-  - **Direct file execution (routine non-sensitive edits):** Pass `workdir="<repo_root>"`, `model="gpt-6.1-sol"`, `reasoning_effort="ultra"`, and on Windows `sandbox="full-access"` (or `"workspace-write"` on macOS/Linux; on Windows, native `workspace-write` fails with `access denied` unless Windows Sandbox ACLs were initialized).
-  - **Patch-only mode (security-sensitive or cautious edits):** Pass `sandbox="read-only"` and `reasoning_effort="ultra"`, have `gpt-6.1-sol` return exact diffs/code, then review and apply them with `edit_file` / `write_file`.
-- **Prompt guardrails**: Every dispatch must pass the **full detailed Phase 1 specification** (exact target files/symbols, step-by-step changes, signatures, edge cases, invariants, repo conventions, and verification checks — never a high-level one-liner) and instruct `gpt-6.1-sol`: *"Follow the exact step-by-step plan. Modify ONLY the listed files. Never read .env/secrets or run destructive git/system commands. If any assumption, file path, or interface does not match the plan, stop immediately instead of guessing. Report modified files, checks run, and any blockers."*
-- **Automatic retry & error classification**: `xingchi.py` / `xingchi_mcp.py` automatically retries `transient_network_error` (disconnect, timeout, reset, incomplete stream, HTTP 429/5xx) up to 3 times with exponential backoff + jitter, fresh HTTPS connections, and `/v1/models` health ping.
+Review XingChi's compact Phase 1 plan **without re-reading the entire repo** (only spot-check a specific file/lines with `read_file` if something in the plan looks questionable or security-sensitive):
 
-### Phase 3 — Connection Recovery vs. Logic Re-Planning
+1. **Plan Review**: Verify architectural soundness, edge cases, scope discipline, and minimal complexity. Tighten or amend any weak points directly in the approved plan text.
+2. **User Confirmation (when needed)**: If the plan raises open questions, breaking changes, or major architectural tradeoffs, show the compact plan to the user and confirm before Phase 3.
+3. **Mandatory Security Gate (Before Any Writable Dispatch)**:
+   - **Hard runtime checks**: `xingchi.py` automatically scans prompts for secret patterns (`error_type="security_error"`) and blocks writable sandboxes on root/home/system/credential directories before invoking Codex.
+   - **Sensitive data leakage check**: Confirm zero secrets/tokens/private keys are in the prompt and forbid reading `.env*`/credentials or printing secret env vars.
+   - **Risky system operation check**: Check whether the plan touches files outside the repo, deletes/overwrites critical files, runs dangerous shell/git commands (`rm -rf`, `Remove-Item -Recurse`, `git reset --hard`, `git push`, system/registry edits, untrusted script downloads), or modifies authentication, authorization, permissions, firewall, sandbox, or security configuration.
+   - **Windows `full-access` restriction**:
+     - **NEVER automatically grant `sandbox="full-access"`** to tasks involving security-sensitive logic, credentials/auth/permissions, security configs, or risky system operations.
+     - If any security factor or risk is detected, either:
+       - Run Phase 3 with **`sandbox="read-only"`** so `gpt-6.1-sol` returns only minimal unified diffs for the sensitive hunks, which the **active Antigravity model** verifies and applies via `edit_file` / `write_file`, **OR**
+       - Ask the **user directly for explicit confirmation** before permitting `sandbox="full-access"`.
 
-Distinguish `error_type` returned by `xingchi_mcp.py` / `xingchi.py` before deciding the next action:
+### Phase 3 — Scoped Execution + Self-Test/Fix Loop (`gpt-6.1-sol` Executor, `ultra`)
 
-1. **`transient_network_error` (Connection loss / timeout / 429 / 5xx)**:
-   - **Do NOT count `transient_network_error` toward the 2-attempt logic-error re-plan limit.**
-   - **Safe Idempotent Resume (especially for `full-access` / `workspace-write`):** Whenever a mid-run disconnect occurs during a writable session, **before calling `gpt-6.1-sol` again**, the active Antigravity model MUST inspect `git status`, `git diff`, and/or `read_file` on the target files to determine what was already written vs. what is partial/incomplete, then send a continuation prompt covering **only the remaining work** so existing changes are not corrupted or blindly overwritten.
-   - **Exhausted retries fallback (`retries_exhausted: true`):** If automatic retries are exhausted and XingChi remains unreachable, report the exact failure state (including any partial file changes already on disk) to the user and **ask whether the user wants to wait and retry `gpt-6.1-sol` or let the active Antigravity model temporarily take over and finish the task.**
-2. **`auth_error` or `config_error`**:
-   - Stop immediately, report the exact error (`XINGCHI_API_KEY`, `client_not_allowed`, path/binary issue), and do not retry blindly.
-3. **Logic / execution failure (`execution_error` or unexpected output)**:
-   - If `gpt-6.1-sol` hits an interface mismatch, fails verification twice on logic/code issues, or surfaces an unsettled design choice, **return control to the active Antigravity model** to inspect `git diff`, repair the plan, and re-dispatch a clearer step.
+Invoke `gpt-6.1-sol` via `call_mcp_tool` (`xingchi_gpt` / `xingchi_ask`), or fall back to [xingchi.py](../xingchi-api/scripts/xingchi.py) via `run_command` if MCP is unavailable or if the active session's cached MCP tool schema lacks `sandbox`, `reasoning_effort="ultra"`, or `response_mode`.
 
-### Phase 4 — Diff Review & Final Verification (Active Antigravity Model)
+- **Default reasoning effort (`ultra`) & role overrides:** Always pass `reasoning_effort="ultra"` (CLI `--effort ultra`) by default for every `gpt-6.1-sol` call (`xingchi_ask`, `xingchi_review`, and `xingchi.py`), unless the user explicitly asks for another level (`low`, `medium`, `high`, `xhigh`, or `max`). Optional env overrides `XINGCHI_PLAN_EFFORT`, `XINGCHI_EXEC_EFFORT`, and `XINGCHI_REVIEW_EFFORT` apply when `reasoning_effort` is omitted. Omit `timeout` to use the `300`s deep-reasoning per-attempt default; `overall_deadline` defaults to `540`s (strictly below MCP's `600`s cap).
+- **Execution modes (subject to the Phase 2 Security Gate)**:
+  - **Direct file execution (routine non-sensitive edits):** Pass `workdir="<repo_root>"`, `model="gpt-6.1-sol"`, `reasoning_effort="ultra"`, `response_mode="execute"`, `allowed_files=[...approved target paths...]`, `persist_session=True`, and on Windows `sandbox="full-access"` (or `"workspace-write"` on macOS/Linux; on Windows, native `workspace-write` fails with `access denied` unless Windows Sandbox ACLs were initialized).
+  - **Patch-only mode (security-sensitive or cautious edits):** Pass `sandbox="read-only"`, `reasoning_effort="ultra"`, have `gpt-6.1-sol` return minimal unified diffs, then review and apply them with `edit_file` / `write_file`.
+- **Single Cohesive Execute + Self-Test Loop & Session Reuse**: Instruct `gpt-6.1-sol` to implement all approved steps, run the Verification Commands itself inside `workdir`, and fix lint/type/test failures within the same run before returning. When `persist_session=True`, `_meta` returns `session_id` so any in-phase follow-up fix can pass `resume_session_id` without re-reading the entire repo; `_meta` also automatically includes `changed_files`, `out_of_scope_files`, `git_diff_stat`, and `full_output_path` (when output exceeded `max_output_chars` and was archived to `runs/`).
+- **Prompt & Compact Output Guardrails**: Pass the approved detailed plan and instruct `gpt-6.1-sol`: *"Follow the approved plan strictly. Modify ONLY the listed files. Never read .env/secrets or run destructive git/system commands. Run the listed verification commands and fix failures before finishing. If any assumption or interface contradicts the plan, stop immediately instead of guessing. Do NOT paste full file contents or verbose logs."*
+- **Connection Resilience & Error Classification**:
+  - `xingchi.py` / `xingchi_mcp.py` automatically retries `transient_network_error` (disconnect, timeout, reset, incomplete stream, HTTP 429/5xx) up to 3 times with exponential backoff + jitter, fresh HTTPS connections, and `/v1/models` health ping — bounded by `overall_deadline` (`540`s).
+  - **Dirty-workspace retry guard:** If a writable run (`full-access` / `workspace-write`) already modified any file before disconnecting, `xingchi.py` **stops automatic retry immediately** and returns `partial_writes_detected: true` with `partial_changed_files`. Do NOT count `transient_network_error` toward the 2-attempt logic-error limit. Inspect `partial_changed_files` / `git diff --stat` (and read only partially written files if needed) before dispatching a continuation prompt covering **only remaining work** (optionally passing `resume_session_id` if available). If `retries_exhausted: true` or `deadline_exceeded: true`, report the exact failure state and **ask the user whether to wait/retry `gpt-6.1-sol` or let the active Antigravity model finish the task.**
+  - **`security_error`, `auth_error`, or `config_error`**: Stop immediately, report the exact error (`security_error`, `XINGCHI_API_KEY`, `client_not_allowed`, path/binary issue), and do not retry blindly.
+  - **Logic / execution failure (`execution_error` or repeated failure)**: If `gpt-6.1-sol` hits an interface mismatch, fails verification twice on logic/code issues, or surfaces an unsettled design choice, **return control to the active Antigravity model** to inspect only the failing region, update the plan, and re-dispatch.
 
-Never trust executor claims without inspecting the actual files and command results:
+### Phase 4 — Independent XingChi Diff Review & Thin Antigravity Final Sign-Off
 
-1. Inspect all changes (`git status`, `git diff`, and `read_file` on modified regions). Optionally run `xingchi_review` (defaulting to `reasoning_effort="ultra"` unless overridden) for an extra review pass on larger changes.
-2. Run actual build, lint, or test commands after the final edit.
-3. If verification fails, loop back to Phase 3 (or apply a small verified fix directly).
-4. Summarize only directly observed file paths, changes, and verification outputs.
+Keep diff review heavy on XingChi and final sign-off lightweight (yet directly verified) on Antigravity:
+
+1. **Independent XingChi Diff Review (for non-trivial changes)**: Run `xingchi_review` (`workdir="<repo_root>"`, `reasoning_effort="ultra"`, `response_mode="review"`). **NEVER pass `resume_session_id` for review** — `xingchi_review` always runs in a fresh `--ephemeral` session for unbiased checking of bugs, regressions, edge cases, and security issues (`verdict`, `findings`, `summary`). If actionable bugs are found, send a compact fix dispatch to `gpt-6.1-sol` (or apply a 1–2 line fix directly).
+2. **Thin Scope Check (Active Antigravity Model)**: Inspect `changed_files`, `out_of_scope_files`, and `git_diff_stat` from Phase 3 `_meta` (or run `git status --short` / `git diff --stat` if needed). Do **not** dump large full diffs into Antigravity's context; only `read_file` targeted hunks if security-sensitive, `out_of_scope_files` is non-empty, or flagged by `xingchi_review`.
+3. **Final Verification Sign-Off**: Run a concise final verification command (using quiet/summary flags where available so stdout stays short) after the last edit so Antigravity directly observes the passing result.
+4. **Concise Summary**: Report only directly observed file paths, changes, review results, and verification outputs.

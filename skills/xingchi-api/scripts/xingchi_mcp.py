@@ -14,7 +14,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import xingchi  # noqa: E402
 
-SERVER_INFO = {"name": "xingchi-gpt", "version": "1.2.0"}
+SERVER_INFO = {"name": "xingchi-gpt", "version": "1.3.0"}
 SUPPORTED_PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 
 _REASONING_EFFORT_PROP = {
@@ -34,6 +34,24 @@ _TIMEOUT_PROP = {
         f"or {xingchi.DEFAULT_DEEP_ATTEMPT_TIMEOUT} for max/ultra)."
     ),
 }
+_OVERALL_DEADLINE_PROP = {
+    "type": "integer",
+    "minimum": 30,
+    "maximum": 580,
+    "description": (
+        f"Cumulative deadline across retries in seconds (default: {xingchi.DEFAULT_OVERALL_DEADLINE}, "
+        "bounded below MCP 600s timeout)."
+    ),
+}
+_MAX_OUTPUT_CHARS_PROP = {
+    "type": "integer",
+    "minimum": 0,
+    "maximum": 100000,
+    "description": (
+        f"Archive full output and truncate above N chars (default: {xingchi.DEFAULT_MAX_OUTPUT_CHARS}, "
+        "0 disables)."
+    ),
+}
 _MAX_RETRIES_PROP = {
     "type": "integer",
     "minimum": 0,
@@ -47,7 +65,8 @@ TOOLS = [
         "description": (
             "Ask or delegate execution to gpt-6.1-sol via the XingChi API gateway "
             "(https://api.xingchiapi.com/v1) using the official Codex CLI Responses runtime. "
-            "Automatically retries transient network/gateway errors with exponential backoff."
+            "Enforces Security Gate prompt/workdir checks, dirty-workspace retry guard, and "
+            "optional structured JSON schemas."
         ),
         "inputSchema": {
             "type": "object",
@@ -75,6 +94,28 @@ TOOLS = [
                     "default": "read-only",
                 },
                 "reasoning_effort": _REASONING_EFFORT_PROP,
+                "response_mode": {
+                    "type": "string",
+                    "enum": list(xingchi.VALID_RESPONSE_MODES),
+                    "default": "text",
+                    "description": (
+                        "Output schema enforcement mode: 'text' (freeform), 'plan', 'execute', or 'review'."
+                    ),
+                },
+                "persist_session": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Persist Codex session so follow-up fixes can pass resume_session_id.",
+                },
+                "resume_session_id": {
+                    "type": "string",
+                    "description": "Optional prior Codex session ID to resume (not for review).",
+                },
+                "allowed_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional approved relative/repo file paths for post-run scope audit.",
+                },
                 "web_search": {
                     "type": "boolean",
                     "description": "Enable live web search (default: true).",
@@ -86,6 +127,8 @@ TOOLS = [
                     "description": "Optional local image paths to attach.",
                 },
                 "timeout": _TIMEOUT_PROP,
+                "overall_deadline": _OVERALL_DEADLINE_PROP,
+                "max_output_chars": _MAX_OUTPUT_CHARS_PROP,
                 "max_retries": _MAX_RETRIES_PROP,
             },
             "required": ["prompt"],
@@ -94,7 +137,7 @@ TOOLS = [
     {
         "name": "xingchi_review",
         "description": (
-            "Run a non-interactive Git code review with gpt-6.1-sol on XingChi. "
+            "Run an independent non-interactive Git code review with gpt-6.1-sol on XingChi. "
             "Defaults to reviewing uncommitted changes in workdir."
         ),
         "inputSchema": {
@@ -122,7 +165,15 @@ TOOLS = [
                     "default": "gpt-6.1-sol",
                 },
                 "reasoning_effort": _REASONING_EFFORT_PROP,
+                "response_mode": {
+                    "type": "string",
+                    "enum": ["text", "review"],
+                    "default": "text",
+                    "description": "Output schema enforcement mode: 'text' or structured 'review' JSON.",
+                },
                 "timeout": _TIMEOUT_PROP,
+                "overall_deadline": _OVERALL_DEADLINE_PROP,
+                "max_output_chars": _MAX_OUTPUT_CHARS_PROP,
                 "max_retries": _MAX_RETRIES_PROP,
             },
             "required": ["workdir"],
@@ -189,10 +240,25 @@ def _format_failure_payload(
     message: str,
     sandbox: Optional[str] = None,
     attempt_history: Optional[list] = None,
+    partial_writes_detected: bool = False,
+    partial_changed_files: Optional[list] = None,
+    deadline_exceeded: bool = False,
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a structured JSON error payload so orchestrators distinguish error classes."""
-    if error_type == "transient_network_error":
-        if sandbox in ("workspace-write", "full-access"):
+    if error_type == "security_error":
+        hint = (
+            "Blocked by hard Security Gate before dispatching to XingChi. "
+            "Remove secret patterns from prompt or choose a safe repository workdir."
+        )
+    elif error_type == "transient_network_error":
+        if partial_writes_detected:
+            hint = (
+                "Writable XingChi run modified file(s) before disconnecting, so automatic retry "
+                "stopped safely. Inspect git status/diff and partial_changed_files, then resume "
+                "with only remaining work (optionally passing session_id)."
+            )
+        elif sandbox in ("workspace-write", "full-access"):
             hint = (
                 "Transient XingChi disconnect/timeout after retries. Inspect git status/diff "
                 "and target files before re-dispatching remaining work; do NOT count this "
@@ -212,30 +278,75 @@ def _format_failure_payload(
     else:
         hint = "Non-transient execution failure; inspect prompt/code and consider re-planning."
 
+    payload: Dict[str, Any] = {
+        "ok": False,
+        "error_type": error_type,
+        "retryable": retryable,
+        "retries_exhausted": retries_exhausted,
+        "model": model,
+        "attempts": attempts,
+        "message": message,
+        "hint": hint,
+        "attempt_history": attempt_history or [],
+    }
+    if partial_writes_detected:
+        payload["partial_writes_detected"] = True
+        payload["partial_changed_files"] = partial_changed_files or []
+    if deadline_exceeded:
+        payload["deadline_exceeded"] = True
+    if session_id:
+        payload["session_id"] = session_id
+
     return _tool_result(
-        json.dumps(
-            {
-                "ok": False,
-                "error_type": error_type,
-                "retryable": retryable,
-                "retries_exhausted": retries_exhausted,
-                "model": model,
-                "attempts": attempts,
-                "message": message,
-                "hint": hint,
-                "attempt_history": attempt_history or [],
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
+        json.dumps(payload, indent=2, ensure_ascii=False),
         is_error=True,
     )
 
 
-def _format_codex_result(res: Dict[str, Any], *, sandbox: Optional[str] = None) -> Dict[str, Any]:
+def _build_compact_meta(
+    res: Dict[str, Any], *, sandbox: Optional[str], include_session_id: bool
+) -> Dict[str, Any]:
+    """Extract only non-empty runtime metadata so Antigravity context stays compact."""
+    meta: Dict[str, Any] = {}
+    if include_session_id and res.get("session_id"):
+        meta["session_id"] = res["session_id"]
+    ws = res.get("workspace_changes")
+    if isinstance(ws, dict) and sandbox in ("workspace-write", "full-access"):
+        if ws.get("changed_files"):
+            meta["changed_files"] = ws["changed_files"]
+        if ws.get("out_of_scope_files"):
+            meta["out_of_scope_files"] = ws["out_of_scope_files"]
+        if ws.get("git_diff_stat"):
+            meta["git_diff_stat"] = ws["git_diff_stat"]
+    if res.get("output_truncated"):
+        meta["output_truncated"] = True
+        if res.get("full_output_path"):
+            meta["full_output_path"] = res["full_output_path"]
+    return meta
+
+
+def _format_codex_result(
+    res: Dict[str, Any],
+    *,
+    sandbox: Optional[str] = None,
+    response_mode: str = "text",
+    include_session_id: bool = False,
+) -> Dict[str, Any]:
     """Convert a run_codex_ask / run_codex_review dict into an MCP tool result."""
     if res.get("ok"):
-        return _tool_result(res.get("output") or "(empty response)")
+        output = res.get("output") or "(empty response)"
+        meta = _build_compact_meta(res, sandbox=sandbox, include_session_id=include_session_id)
+        if meta:
+            if response_mode != "text" and not res.get("output_truncated"):
+                try:
+                    parsed = json.loads(output)
+                    if isinstance(parsed, dict):
+                        parsed["_meta"] = meta
+                        return _tool_result(json.dumps(parsed, ensure_ascii=False))
+                except ValueError:
+                    pass
+            return _tool_result(output + "\n\n[xingchi_meta] " + json.dumps(meta, ensure_ascii=False))
+        return _tool_result(output)
 
     message = (
         res.get("reason")
@@ -252,6 +363,10 @@ def _format_codex_result(res: Dict[str, Any], *, sandbox: Optional[str] = None) 
         message=str(message),
         sandbox=sandbox,
         attempt_history=res.get("attempt_history"),
+        partial_writes_detected=bool(res.get("partial_writes_detected")),
+        partial_changed_files=res.get("partial_changed_files"),
+        deadline_exceeded=bool(res.get("deadline_exceeded")),
+        session_id=res.get("session_id"),
     )
 
 
@@ -281,14 +396,14 @@ def _parse_int_bound(
 
 
 def _parse_exec_options(
-    args: Dict[str, Any], model: str
-) -> Tuple[Optional[str], Optional[int], Optional[int], Optional[Dict[str, Any]]]:
-    """Validate optional reasoning_effort, timeout, and max_retries MCP arguments."""
+    args: Dict[str, Any], model: str, *, allowed_modes: Tuple[str, ...]
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Validate common MCP execution parameters for ask and review."""
     raw_effort = args.get("reasoning_effort")
     effort: Optional[str] = None
     if raw_effort is not None:
         if not isinstance(raw_effort, str):
-            return None, None, None, _format_failure_payload(
+            return None, _format_failure_payload(
                 model=model,
                 error_type="config_error",
                 retryable=False,
@@ -299,7 +414,7 @@ def _parse_exec_options(
         try:
             effort = xingchi.normalize_reasoning_effort(raw_effort)
         except xingchi.XingChiError as exc:
-            return None, None, None, _format_failure_payload(
+            return None, _format_failure_payload(
                 model=model,
                 error_type=exc.error_type,
                 retryable=False,
@@ -308,13 +423,101 @@ def _parse_exec_options(
                 message=str(exc),
             )
 
+    raw_mode = args.get("response_mode")
+    if raw_mode is not None and not isinstance(raw_mode, str):
+        return None, _format_failure_payload(
+            model=model,
+            error_type="config_error",
+            retryable=False,
+            attempts=1,
+            retries_exhausted=False,
+            message=f"Invalid response_mode '{raw_mode}'.",
+        )
+    try:
+        response_mode = xingchi.normalize_response_mode(raw_mode, allowed=allowed_modes)
+    except xingchi.XingChiError as exc:
+        return None, _format_failure_payload(
+            model=model,
+            error_type=exc.error_type,
+            retryable=False,
+            attempts=1,
+            retries_exhausted=False,
+            message=str(exc),
+        )
+
     timeout, err = _parse_int_bound(args, "timeout", 10, 600, model)
     if err is not None:
-        return None, None, None, err
+        return None, err
+    overall_deadline, err = _parse_int_bound(args, "overall_deadline", 30, 580, model)
+    if err is not None:
+        return None, err
+    max_output_chars, err = _parse_int_bound(args, "max_output_chars", 0, 100000, model)
+    if err is not None:
+        return None, err
     max_retries, err = _parse_int_bound(args, "max_retries", 0, 5, model)
     if err is not None:
-        return None, None, None, err
-    return effort, timeout, max_retries, None
+        return None, err
+
+    return {
+        "effort": effort,
+        "response_mode": response_mode,
+        "timeout": timeout,
+        "overall_deadline": overall_deadline,
+        "max_output_chars": max_output_chars,
+        "max_retries": max_retries,
+    }, None
+
+
+def _parse_ask_extra_args(
+    args: Dict[str, Any], model: str
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Validate ask-specific session and allowed_files options."""
+    raw_persist = args.get("persist_session", False)
+    if not isinstance(raw_persist, bool):
+        return None, _format_failure_payload(
+            model=model,
+            error_type="config_error",
+            retryable=False,
+            attempts=1,
+            retries_exhausted=False,
+            message="persist_session must be a boolean.",
+        )
+
+    raw_resume = args.get("resume_session_id")
+    resume_id: Optional[str] = None
+    if raw_resume is not None:
+        if not isinstance(raw_resume, str) or not raw_resume.strip():
+            return None, _format_failure_payload(
+                model=model,
+                error_type="config_error",
+                retryable=False,
+                attempts=1,
+                retries_exhausted=False,
+                message="resume_session_id must be a non-empty string.",
+            )
+        resume_id = raw_resume.strip()
+
+    raw_allowed = args.get("allowed_files")
+    allowed_files: Optional[list] = None
+    if raw_allowed is not None:
+        if not isinstance(raw_allowed, list) or not all(
+            isinstance(x, str) and x.strip() for x in raw_allowed
+        ):
+            return None, _format_failure_payload(
+                model=model,
+                error_type="config_error",
+                retryable=False,
+                attempts=1,
+                retries_exhausted=False,
+                message="allowed_files must be an array of non-empty strings.",
+            )
+        allowed_files = [x.strip() for x in raw_allowed]
+
+    return {
+        "persist_session": raw_persist,
+        "resume_session_id": resume_id,
+        "allowed_files": allowed_files,
+    }, None
 
 
 def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -344,21 +547,38 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                 retries_exhausted=False,
                 message=f"Invalid sandbox '{sandbox}'.",
             )
-        effort, timeout, max_retries, err_payload = _parse_exec_options(args, chosen_model)
-        if err_payload is not None:
-            return err_payload
+        opts, err_payload = _parse_exec_options(
+            args, chosen_model, allowed_modes=xingchi.VALID_RESPONSE_MODES
+        )
+        if err_payload is not None or opts is None:
+            return err_payload  # type: ignore[return-value]
+        extras, err_payload = _parse_ask_extra_args(args, chosen_model)
+        if err_payload is not None or extras is None:
+            return err_payload  # type: ignore[return-value]
+
         res = xingchi.run_codex_ask(
             prompt,
             model=args.get("model"),
             workdir=args.get("workdir"),
             sandbox=sandbox,
-            reasoning_effort=effort,
+            reasoning_effort=opts["effort"],
+            response_mode=opts["response_mode"],
+            persist_session=extras["persist_session"],
+            resume_session_id=extras["resume_session_id"],
+            allowed_files=extras["allowed_files"],
             images=args.get("images"),
             web_search=bool(args.get("web_search", True)),
-            timeout=timeout,
-            max_retries=max_retries,
+            timeout=opts["timeout"],
+            overall_deadline=opts["overall_deadline"],
+            max_output_chars=opts["max_output_chars"],
+            max_retries=opts["max_retries"],
         )
-        return _format_codex_result(res, sandbox=sandbox)
+        return _format_codex_result(
+            res,
+            sandbox=sandbox,
+            response_mode=opts["response_mode"],
+            include_session_id=bool(extras["persist_session"] or extras["resume_session_id"]),
+        )
 
     if name == "xingchi_review":
         chosen_model = str(args.get("model") or xingchi.get_default_model())
@@ -372,23 +592,31 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                 retries_exhausted=False,
                 message="workdir is required.",
             )
-        effort, timeout, max_retries, err_payload = _parse_exec_options(args, chosen_model)
-        if err_payload is not None:
-            return err_payload
+        opts, err_payload = _parse_exec_options(args, chosen_model, allowed_modes=("text", "review"))
+        if err_payload is not None or opts is None:
+            return err_payload  # type: ignore[return-value]
         base = args.get("base")
         commit = args.get("commit")
         res = xingchi.run_codex_review(
             workdir=workdir,
             prompt=args.get("prompt"),
             model=args.get("model"),
-            reasoning_effort=effort,
+            reasoning_effort=opts["effort"],
+            response_mode=opts["response_mode"],
             uncommitted=not (base or commit),
             base=base,
             commit=commit,
-            timeout=timeout,
-            max_retries=max_retries,
+            timeout=opts["timeout"],
+            overall_deadline=opts["overall_deadline"],
+            max_output_chars=opts["max_output_chars"],
+            max_retries=opts["max_retries"],
         )
-        return _format_codex_result(res, sandbox="read-only")
+        return _format_codex_result(
+            res,
+            sandbox="read-only",
+            response_mode=opts["response_mode"],
+            include_session_id=False,
+        )
 
     return _format_failure_payload(
         model=xingchi.get_default_model(),

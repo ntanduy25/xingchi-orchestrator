@@ -25,6 +25,7 @@ credentials.json
 *~
 codex_home/
 scratch_cwd/
+runs/
 .cache/
 
 # OS & editor files

@@ -22,14 +22,15 @@ python "$HOME\.gemini\config\plugins\xingchi\skills\xingchi-api\scripts\xingchi.
 
 When the `xingchi` plugin's MCP server is active, prefer calling its MCP tools directly via `call_mcp_tool`:
 
-- `xingchi_ask`: Send a prompt to `gpt-6.1-sol` (supports optional `workdir`, `sandbox` [`read-only` | `workspace-write` | `full-access`], `reasoning_effort` [`low` | `medium` | `high` | `xhigh` | `max` | `ultra`], `web_search`, `images`, `timeout` [10–600s; defaults to 120s, or 300s for `max`/`ultra`], and `max_retries`).
-- `xingchi_review`: Review uncommitted changes, a branch diff (`base`), or a commit (`commit`) in a Git repository (also supports `reasoning_effort`, `timeout`, and `max_retries`).
+- `xingchi_ask`: Send a prompt to `gpt-6.1-sol` (supports optional `workdir`, `sandbox` [`read-only` | `workspace-write` | `full-access`], `reasoning_effort` [`low` | `medium` | `high` | `xhigh` | `max` | `ultra`], `response_mode` [`text` | `plan` | `execute` | `review`], `persist_session`, `resume_session_id`, `allowed_files`, `web_search`, `images`, `timeout` [10–600s; defaults to 120s, or 300s for `max`/`ultra`], `overall_deadline` [30–580s; defaults to 540s], `max_output_chars` [defaults to 12000], and `max_retries`).
+- `xingchi_review`: Review uncommitted changes, a branch diff (`base`), or a commit (`commit`) in a Git repository (also supports `reasoning_effort`, `response_mode` [`text` | `review`], `timeout`, `overall_deadline`, `max_output_chars`, and `max_retries`).
 - `xingchi_models`: List available models from `GET /v1/models`.
 
-Note on resilience & error classification:
+Note on resilience, hard safety & error classification:
 
-- Transient network/stream/rate-limit/5xx failures automatically retry (default up to 3 retries with exponential backoff + jitter + `/v1/models` reconnect ping).
-- MCP failures return structured JSON with `error_type` (`transient_network_error`, `auth_error`, `config_error`, or `execution_error`), `retryable`, `attempts`, and `retries_exhausted`.
+- Hard Security Gate in `xingchi.py`: scans prompts for secret patterns (returning `security_error` before dispatch) and blocks writable sandboxes on root/home/system/credential directories.
+- Transient network/stream/rate-limit/5xx failures automatically retry (default up to 3 retries with exponential backoff + jitter + `/v1/models` reconnect ping), bounded by `overall_deadline` (`540`s) and aborted immediately if a writable run already modified files (`partial_writes_detected: true`).
+- MCP failures return structured JSON with `error_type` (`security_error`, `transient_network_error`, `auth_error`, `config_error`, or `execution_error`), `retryable`, `attempts`, and `retries_exhausted`.
 
 ## Fallback CLI Usage (`scripts/xingchi.py`)
 
@@ -45,11 +46,14 @@ python "$HOME\.gemini\config\plugins\xingchi\skills\xingchi-api\scripts\xingchi.
 # Inspect current workspace read-only
 python "$HOME\.gemini\config\plugins\xingchi\skills\xingchi-api\scripts\xingchi.py" ask --workdir "." --effort high --prompt "Review kiến trúc module auth và chỉ ra các edge case."
 
-# Let gpt-6.1-sol edit files directly in workspace (Windows: full-access; macOS/Linux: workspace-write)
-python "$HOME\.gemini\config\plugins\xingchi\skills\xingchi-api\scripts\xingchi.py" ask --workdir "." --sandbox full-access --prompt "Cập nhật hàm X trong file Y theo spec..."
+# Let gpt-6.1-sol edit files directly with schema, scope audit, and persisted session
+python "$HOME\.gemini\config\plugins\xingchi\skills\xingchi-api\scripts\xingchi.py" ask --workdir "." --sandbox full-access --effort ultra --mode execute --persist-session --allow-file "src/auth.py" --prompt "Cập nhật hàm X trong file Y theo spec..."
 
-# Review uncommitted git changes
-python "$HOME\.gemini\config\plugins\xingchi\skills\xingchi-api\scripts\xingchi.py" review --workdir "."
+# Resume a persisted coding session for follow-up fixes (never use --resume for review)
+python "$HOME\.gemini\config\plugins\xingchi\skills\xingchi-api\scripts\xingchi.py" ask --workdir "." --sandbox full-access --effort ultra --resume "<session_id>" --prompt "Sửa lỗi test case còn lại..."
+
+# Review uncommitted git changes (structured JSON)
+python "$HOME\.gemini\config\plugins\xingchi\skills\xingchi-api\scripts\xingchi.py" review --workdir "." --effort ultra --mode review
 ```
 
 ## Guardrails

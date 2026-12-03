@@ -1,8 +1,8 @@
 {
   "name": "xingchi",
   "displayName": "XingChi (gpt-6.1-sol)",
-  "description": "Use gpt-6.1-sol via the XingChi API gateway (api.xingchiapi.com) inside Antigravity using the official Codex CLI runtime, featuring active-model Planner+Executor orchestration (/xingchi-orchestrator) with a Security Gate, automatic reconnect/backoff, chat, code review, and model lookup.",
-  "version": "1.2.0",
+  "description": "Use gpt-6.1-sol via the XingChi API gateway (api.xingchiapi.com) inside Antigravity using the official Codex CLI runtime, featuring a token-efficient Thin-Orchestrator (/xingchi-orchestrator) with XingChi read-only planning, Security Gate, ultra-effort execution/self-testing/review, automatic reconnect/backoff, chat, code review, and model lookup.",
+  "version": "1.3.0",
   "homepage": "https://api.xingchiapi.com",
   "repository": "https://github.com/ntanduy25/xingchi-orchestrator",
   "logo": "assets/logo.svg",
