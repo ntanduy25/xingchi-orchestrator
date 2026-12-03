@@ -14,8 +14,32 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import xingchi  # noqa: E402
 
-SERVER_INFO = {"name": "xingchi-gpt", "version": "1.1.0"}
+SERVER_INFO = {"name": "xingchi-gpt", "version": "1.2.0"}
 SUPPORTED_PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
+
+_REASONING_EFFORT_PROP = {
+    "type": "string",
+    "enum": list(xingchi.VALID_REASONING_EFFORTS),
+    "description": (
+        "Optional reasoning effort level (low, medium, high, xhigh, max, ultra). "
+        "Default to 'ultra' in /xingchi-orchestrator workflows unless overridden."
+    ),
+}
+_TIMEOUT_PROP = {
+    "type": "integer",
+    "minimum": 10,
+    "maximum": 600,
+    "description": (
+        f"Per-attempt timeout in seconds (default: {xingchi.DEFAULT_ATTEMPT_TIMEOUT}, "
+        f"or {xingchi.DEFAULT_DEEP_ATTEMPT_TIMEOUT} for max/ultra)."
+    ),
+}
+_MAX_RETRIES_PROP = {
+    "type": "integer",
+    "minimum": 0,
+    "maximum": 5,
+    "description": f"Max automatic retries on transient_network_error (default: {xingchi.DEFAULT_MAX_RETRIES}).",
+}
 
 TOOLS = [
     {
@@ -50,11 +74,7 @@ TOOLS = [
                     ),
                     "default": "read-only",
                 },
-                "reasoning_effort": {
-                    "type": "string",
-                    "enum": ["low", "medium", "high", "xhigh"],
-                    "description": "Optional reasoning effort level.",
-                },
+                "reasoning_effort": _REASONING_EFFORT_PROP,
                 "web_search": {
                     "type": "boolean",
                     "description": "Enable live web search (default: true).",
@@ -65,18 +85,8 @@ TOOLS = [
                     "items": {"type": "string"},
                     "description": "Optional local image paths to attach.",
                 },
-                "timeout": {
-                    "type": "integer",
-                    "minimum": 10,
-                    "maximum": 300,
-                    "description": "Per-attempt timeout in seconds (default: 120).",
-                },
-                "max_retries": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 5,
-                    "description": "Max automatic retries on transient_network_error (default: 3).",
-                },
+                "timeout": _TIMEOUT_PROP,
+                "max_retries": _MAX_RETRIES_PROP,
             },
             "required": ["prompt"],
         },
@@ -111,18 +121,9 @@ TOOLS = [
                     "description": "Model ID (defaults to gpt-6.1-sol).",
                     "default": "gpt-6.1-sol",
                 },
-                "timeout": {
-                    "type": "integer",
-                    "minimum": 10,
-                    "maximum": 300,
-                    "description": "Per-attempt timeout in seconds (default: 120).",
-                },
-                "max_retries": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 5,
-                    "description": "Max automatic retries on transient_network_error (default: 3).",
-                },
+                "reasoning_effort": _REASONING_EFFORT_PROP,
+                "timeout": _TIMEOUT_PROP,
+                "max_retries": _MAX_RETRIES_PROP,
             },
             "required": ["workdir"],
         },
@@ -254,16 +255,79 @@ def _format_codex_result(res: Dict[str, Any], *, sandbox: Optional[str] = None) 
     )
 
 
+def _parse_int_bound(
+    args: Dict[str, Any], key: str, minimum: int, maximum: int, model: str
+) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
+    """Parse an optional bounded integer MCP argument (rejecting booleans)."""
+    raw = args.get(key)
+    if raw is None:
+        return None, None
+    val = -1
+    if not isinstance(raw, bool):
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            val = -1
+    if isinstance(raw, bool) or val < minimum or val > maximum:
+        return None, _format_failure_payload(
+            model=model,
+            error_type="config_error",
+            retryable=False,
+            attempts=1,
+            retries_exhausted=False,
+            message=f"Invalid {key} '{raw}'. Expected integer in {minimum}..{maximum}.",
+        )
+    return val, None
+
+
+def _parse_exec_options(
+    args: Dict[str, Any], model: str
+) -> Tuple[Optional[str], Optional[int], Optional[int], Optional[Dict[str, Any]]]:
+    """Validate optional reasoning_effort, timeout, and max_retries MCP arguments."""
+    raw_effort = args.get("reasoning_effort")
+    effort: Optional[str] = None
+    if raw_effort is not None:
+        if not isinstance(raw_effort, str):
+            return None, None, None, _format_failure_payload(
+                model=model,
+                error_type="config_error",
+                retryable=False,
+                attempts=1,
+                retries_exhausted=False,
+                message=f"Invalid reasoning_effort '{raw_effort}'.",
+            )
+        try:
+            effort = xingchi.normalize_reasoning_effort(raw_effort)
+        except xingchi.XingChiError as exc:
+            return None, None, None, _format_failure_payload(
+                model=model,
+                error_type=exc.error_type,
+                retryable=False,
+                attempts=1,
+                retries_exhausted=False,
+                message=str(exc),
+            )
+
+    timeout, err = _parse_int_bound(args, "timeout", 10, 600, model)
+    if err is not None:
+        return None, None, None, err
+    max_retries, err = _parse_int_bound(args, "max_retries", 0, 5, model)
+    if err is not None:
+        return None, None, None, err
+    return effort, timeout, max_retries, None
+
+
 def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     if name == "xingchi_models":
         items = xingchi.fetch_models(search=args.get("search"))
         return _tool_result(json.dumps(items, indent=2, ensure_ascii=False))
 
     if name == "xingchi_ask":
+        chosen_model = str(args.get("model") or xingchi.get_default_model())
         prompt = str(args.get("prompt", "")).strip()
         if not prompt:
             return _format_failure_payload(
-                model=str(args.get("model") or xingchi.get_default_model()),
+                model=chosen_model,
                 error_type="config_error",
                 retryable=False,
                 attempts=1,
@@ -273,52 +337,56 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         sandbox = str(args.get("sandbox", "read-only"))
         if sandbox not in {"read-only", "workspace-write", "full-access"}:
             return _format_failure_payload(
-                model=str(args.get("model") or xingchi.get_default_model()),
+                model=chosen_model,
                 error_type="config_error",
                 retryable=False,
                 attempts=1,
                 retries_exhausted=False,
                 message=f"Invalid sandbox '{sandbox}'.",
             )
-        timeout = int(args.get("timeout") or xingchi.DEFAULT_ATTEMPT_TIMEOUT)
-        max_retries = args.get("max_retries")
+        effort, timeout, max_retries, err_payload = _parse_exec_options(args, chosen_model)
+        if err_payload is not None:
+            return err_payload
         res = xingchi.run_codex_ask(
             prompt,
             model=args.get("model"),
             workdir=args.get("workdir"),
             sandbox=sandbox,
-            reasoning_effort=args.get("reasoning_effort"),
+            reasoning_effort=effort,
             images=args.get("images"),
             web_search=bool(args.get("web_search", True)),
             timeout=timeout,
-            max_retries=int(max_retries) if max_retries is not None else None,
+            max_retries=max_retries,
         )
         return _format_codex_result(res, sandbox=sandbox)
 
     if name == "xingchi_review":
+        chosen_model = str(args.get("model") or xingchi.get_default_model())
         workdir = str(args.get("workdir", "")).strip()
         if not workdir:
             return _format_failure_payload(
-                model=str(args.get("model") or xingchi.get_default_model()),
+                model=chosen_model,
                 error_type="config_error",
                 retryable=False,
                 attempts=1,
                 retries_exhausted=False,
                 message="workdir is required.",
             )
+        effort, timeout, max_retries, err_payload = _parse_exec_options(args, chosen_model)
+        if err_payload is not None:
+            return err_payload
         base = args.get("base")
         commit = args.get("commit")
-        timeout = int(args.get("timeout") or xingchi.DEFAULT_ATTEMPT_TIMEOUT)
-        max_retries = args.get("max_retries")
         res = xingchi.run_codex_review(
             workdir=workdir,
             prompt=args.get("prompt"),
             model=args.get("model"),
+            reasoning_effort=effort,
             uncommitted=not (base or commit),
             base=base,
             commit=commit,
             timeout=timeout,
-            max_retries=int(max_retries) if max_retries is not None else None,
+            max_retries=max_retries,
         )
         return _format_codex_result(res, sandbox="read-only")
 

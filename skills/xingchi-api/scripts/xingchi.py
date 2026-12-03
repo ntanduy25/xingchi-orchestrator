@@ -32,6 +32,9 @@ DEFAULT_MAX_RETRIES = 3
 DEFAULT_BASE_DELAY = 1.5
 DEFAULT_MAX_DELAY = 20.0
 DEFAULT_ATTEMPT_TIMEOUT = 120
+DEFAULT_DEEP_ATTEMPT_TIMEOUT = 300
+VALID_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+DEEP_REASONING_EFFORTS = {"max", "ultra"}
 
 TRANSIENT_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 
@@ -98,6 +101,43 @@ def get_base_url() -> str:
 def get_default_model() -> str:
     """Return the default model ID for XingChi requests."""
     return os.environ.get("XINGCHI_DEFAULT_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+
+
+def normalize_reasoning_effort(reasoning_effort: Optional[str]) -> Optional[str]:
+    """Validate and normalize an explicit reasoning effort value."""
+    if reasoning_effort is None:
+        return None
+    eff = reasoning_effort.strip().lower()
+    if not eff:
+        return None
+    if eff not in VALID_REASONING_EFFORTS:
+        raise XingChiError(
+            f"Invalid reasoning_effort '{reasoning_effort}'. "
+            f"Expected one of: {', '.join(VALID_REASONING_EFFORTS)}.",
+            error_type="config_error",
+            retryable=False,
+        )
+    return eff
+
+
+def get_default_effort() -> Optional[str]:
+    """Return optional default reasoning effort from XINGCHI_DEFAULT_EFFORT."""
+    return normalize_reasoning_effort(os.environ.get("XINGCHI_DEFAULT_EFFORT"))
+
+
+def resolve_reasoning_effort(reasoning_effort: Optional[str]) -> Optional[str]:
+    """Resolve explicit reasoning effort or fall back to XINGCHI_DEFAULT_EFFORT."""
+    explicit = normalize_reasoning_effort(reasoning_effort)
+    return explicit if explicit is not None else get_default_effort()
+
+
+def resolve_attempt_timeout(timeout: Optional[int], reasoning_effort: Optional[str]) -> int:
+    """Resolve per-attempt timeout, giving deep reasoning efforts a larger default."""
+    if timeout is not None:
+        return max(1, int(timeout))
+    if reasoning_effort in DEEP_REASONING_EFFORTS:
+        return DEFAULT_DEEP_ATTEMPT_TIMEOUT
+    return DEFAULT_ATTEMPT_TIMEOUT
 
 
 def _get_int_env(name: str, default: int, *, minimum: int = 0) -> int:
@@ -702,7 +742,7 @@ def run_codex_ask(
     reasoning_effort: Optional[str] = None,
     images: Optional[List[str]] = None,
     web_search: bool = True,
-    timeout: int = DEFAULT_ATTEMPT_TIMEOUT,
+    timeout: Optional[int] = None,
     max_retries: Optional[int] = None,
     base_delay: Optional[float] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -711,6 +751,8 @@ def run_codex_ask(
 ) -> Dict[str, Any]:
     """Run a non-interactive Codex prompt against the XingChi Responses endpoint."""
     chosen_model = (model or get_default_model()).strip()
+    effective_effort = resolve_reasoning_effort(reasoning_effort)
+    effective_timeout = resolve_attempt_timeout(timeout, effective_effort)
     codex_home = ensure_codex_home()
     target_dir = Path(workdir).expanduser().resolve() if workdir else (codex_home / "scratch_cwd")
     if not target_dir.is_dir():
@@ -736,8 +778,8 @@ def run_codex_ask(
             "-o",
             str(out_file),
         ]
-        if reasoning_effort:
-            args.extend(["-c", f'model_reasoning_effort="{reasoning_effort}"'])
+        if effective_effort:
+            args.extend(["-c", f'model_reasoning_effort="{effective_effort}"'])
         if not web_search:
             args.extend(["-c", 'web_search="disabled"'])
         for img in images or []:
@@ -756,7 +798,7 @@ def run_codex_ask(
             prompt=prompt,
             workdir=target_dir,
             out_file=out_file,
-            timeout=timeout,
+            timeout=effective_timeout,
             max_retries=max_retries,
             base_delay=base_delay,
             sleep_fn=sleep_fn,
@@ -764,6 +806,7 @@ def run_codex_ask(
             runner_fn=runner_fn,
         )
         res["model"] = chosen_model
+        res["reasoning_effort"] = effective_effort
         return res
 
 
@@ -772,10 +815,11 @@ def run_codex_review(
     workdir: str,
     prompt: Optional[str] = None,
     model: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
     uncommitted: bool = True,
     base: Optional[str] = None,
     commit: Optional[str] = None,
-    timeout: int = DEFAULT_ATTEMPT_TIMEOUT,
+    timeout: Optional[int] = None,
     max_retries: Optional[int] = None,
     base_delay: Optional[float] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -784,6 +828,8 @@ def run_codex_review(
 ) -> Dict[str, Any]:
     """Run a non-interactive Git review using Codex CLI and XingChi."""
     chosen_model = (model or get_default_model()).strip()
+    effective_effort = resolve_reasoning_effort(reasoning_effort)
+    effective_timeout = resolve_attempt_timeout(timeout, effective_effort)
     target_dir = Path(workdir).expanduser().resolve()
     if not target_dir.is_dir():
         raise XingChiError(
@@ -804,6 +850,8 @@ def run_codex_review(
             "-o",
             str(out_file),
         ]
+        if effective_effort:
+            args.extend(["-c", f'model_reasoning_effort="{effective_effort}"'])
         if commit:
             args.extend(["--commit", commit])
         elif base:
@@ -819,7 +867,7 @@ def run_codex_review(
             prompt=prompt,
             workdir=target_dir,
             out_file=out_file,
-            timeout=timeout,
+            timeout=effective_timeout,
             max_retries=max_retries,
             base_delay=base_delay,
             sleep_fn=sleep_fn,
@@ -827,6 +875,7 @@ def run_codex_review(
             runner_fn=runner_fn,
         )
         res["model"] = chosen_model
+        res["reasoning_effort"] = effective_effort
         return res
 
 
@@ -840,11 +889,21 @@ def run_doctor() -> Dict[str, Any]:
     except Exception as exc:
         codex_err = str(exc)
 
+    default_effort_err = None
+    default_effort = None
+    try:
+        default_effort = get_default_effort()
+    except XingChiError as exc:
+        default_effort_err = str(exc)
+
     codex_home = ensure_codex_home()
     return {
-        "ok": bool(key and codex_exe),
+        "ok": bool(key and codex_exe and not default_effort_err),
         "base_url": get_base_url(),
         "default_model": get_default_model(),
+        "default_effort": default_effort,
+        "default_effort_error": default_effort_err,
+        "supported_reasoning_efforts": list(VALID_REASONING_EFFORTS),
         "api_key": mask_key(key),
         "codex_exe": codex_exe,
         "codex_error": codex_err,
@@ -852,6 +911,7 @@ def run_doctor() -> Dict[str, Any]:
         "config_toml": str(codex_home / "config.toml"),
         "default_max_retries": DEFAULT_MAX_RETRIES,
         "default_attempt_timeout": DEFAULT_ATTEMPT_TIMEOUT,
+        "default_deep_attempt_timeout": DEFAULT_DEEP_ATTEMPT_TIMEOUT,
     }
 
 
@@ -921,6 +981,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
         workdir=workdir,
         prompt=args.prompt,
         model=args.model,
+        reasoning_effort=args.effort,
         uncommitted=not (args.base or args.commit),
         base=args.base,
         commit=args.commit,
@@ -942,6 +1003,24 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     info = run_doctor()
     _print_json(info)
     return 0 if info["ok"] else 1
+
+
+def _add_effort_and_timeout_args(parser: argparse.ArgumentParser) -> None:
+    """Register shared --effort and --timeout flags on Codex execution commands."""
+    parser.add_argument(
+        "--effort",
+        choices=list(VALID_REASONING_EFFORTS),
+        help="Optional reasoning effort override (low, medium, high, xhigh, max, ultra)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help=(
+            f"Per-attempt timeout seconds (default: {DEFAULT_ATTEMPT_TIMEOUT}, "
+            f"or {DEFAULT_DEEP_ATTEMPT_TIMEOUT} for max/ultra)"
+        ),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -973,19 +1052,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["read-only", "workspace-write", "full-access"],
         help="Codex sandbox policy (default: read-only; full-access maps to danger-full-access)",
     )
-    p_ask.add_argument(
-        "--effort",
-        choices=["low", "medium", "high", "xhigh"],
-        help="Optional reasoning effort override",
-    )
     p_ask.add_argument("--image", action="append", help="Attach image file path (repeatable)")
     p_ask.add_argument("--no-search", action="store_true", help="Disable live web search")
-    p_ask.add_argument(
-        "--timeout",
-        type=int,
-        default=DEFAULT_ATTEMPT_TIMEOUT,
-        help=f"Per-attempt timeout seconds (default: {DEFAULT_ATTEMPT_TIMEOUT})",
-    )
+    _add_effort_and_timeout_args(p_ask)
     p_ask.add_argument(
         "--max-retries",
         type=int,
@@ -1001,12 +1070,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--model", default=None, help=f"Model ID (default: {DEFAULT_MODEL})")
     p_rev.add_argument("--base", help="Review diff against base branch")
     p_rev.add_argument("--commit", help="Review a specific commit SHA")
-    p_rev.add_argument(
-        "--timeout",
-        type=int,
-        default=DEFAULT_ATTEMPT_TIMEOUT,
-        help=f"Per-attempt timeout seconds (default: {DEFAULT_ATTEMPT_TIMEOUT})",
-    )
+    _add_effort_and_timeout_args(p_rev)
     p_rev.add_argument(
         "--max-retries",
         type=int,

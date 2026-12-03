@@ -14,11 +14,12 @@ Plugin cho **Google Antigravity** (App, CLI, IDE) tích hợp model **`gpt-6.1-s
 
 - **Skill `/xingchi-orchestrator`**:
   - Phân tích read-only & lập kế hoạch trước khi sửa code.
+  - Mặc định chạy `gpt-6.1-sol` ở mức độ suy nghĩ **`ultra`** (`reasoning_effort="ultra"` / `--effort ultra`, với timeout mặc định `300`s mỗi attempt) trừ khi người dùng chỉ định mức khác (`low` | `medium` | `high` | `xhigh` | `max`).
   - **Mandatory Security Gate**: Kiểm duyệt rò rỉ thông tin nhạy cảm (`XINGCHI_API_KEY`, `.env`, token, credentials, private key) và thao tác rủi ro trước khi gửi ra `api.xingchiapi.com`; trên Windows **không tự động cấp `sandbox="full-access"`** cho tác vụ nhạy cảm/bảo mật.
   - **Tự kết nối lại & khôi phục an toàn**: Tự retry khi gặp `transient_network_error` (mất kết nối, timeout, stream đứt, HTTP 429/5xx) với exponential backoff + jitter và ping `/v1/models`; kiểm tra `git status` / `git diff` trước khi tiếp nối file đang sửa dở.
 - **MCP Server (`xingchi_gpt`)**:
-  - `xingchi_ask`: Hỏi đáp, phân tích hoặc ủy quyền sửa code cho `gpt-6.1-sol` (`workdir`, `sandbox`: `read-only` | `workspace-write` | `full-access`, `reasoning_effort`, `web_search`, `images`, `timeout`, `max_retries`).
-  - `xingchi_review`: Review thay đổi Git (`--uncommitted`, `--base`, `--commit`).
+  - `xingchi_ask`: Hỏi đáp, phân tích hoặc ủy quyền sửa code cho `gpt-6.1-sol` (`workdir`, `sandbox`: `read-only` | `workspace-write` | `full-access`, `reasoning_effort`: `low` | `medium` | `high` | `xhigh` | `max` | `ultra`, `web_search`, `images`, `timeout`, `max_retries`).
+  - `xingchi_review`: Review thay đổi Git (`--uncommitted`, `--base`, `--commit`, hỗ trợ `reasoning_effort`, `timeout`, `max_retries`).
   - `xingchi_models`: Liệt kê model từ `GET /v1/models`.
 - **Skill `xingchi-api` & CLI `xingchi.py`**: Gọi trực tiếp từ terminal hoặc fallback khi không dùng MCP.
 - **Global Rules (`rules/AGENTS.md`)**: Tự động áp dụng cho toàn bộ project trong Antigravity.
@@ -116,6 +117,7 @@ python ~/.gemini/config/plugins/xingchi/skills/xingchi-api/scripts/xingchi.py re
 | `XINGCHI_API_KEY` | *(bắt buộc)* | API key cho `api.xingchiapi.com` |
 | `XINGCHI_BASE_URL` | `https://api.xingchiapi.com/v1` | URL cổng API |
 | `XINGCHI_DEFAULT_MODEL` | `gpt-6.1-sol` | Model mặc định |
+| `XINGCHI_DEFAULT_EFFORT` | *(không đặt)* | Mức độ suy nghĩ mặc định toàn cục (`low` \| `medium` \| `high` \| `xhigh` \| `max` \| `ultra`); `/xingchi-orchestrator` luôn dùng `ultra` |
 | `XINGCHI_MAX_RETRIES` | `3` | Số lần tự retry khi rớt kết nối / 429 / 5xx |
 | `XINGCHI_RETRY_BASE_DELAY` | `1.5` | Độ trễ nền (giây) cho exponential backoff + jitter |
 | `XINGCHI_CODEX_HOME` | `~/.gemini/antigravity/plugin_data/xingchi/codex_home` | Thư mục `CODEX_HOME` tách biệt |

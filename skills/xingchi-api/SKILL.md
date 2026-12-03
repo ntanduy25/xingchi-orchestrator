@@ -22,8 +22,8 @@ python "$HOME\.gemini\config\plugins\xingchi\skills\xingchi-api\scripts\xingchi.
 
 When the `xingchi` plugin's MCP server is active, prefer calling its MCP tools directly via `call_mcp_tool`:
 
-- `xingchi_ask`: Send a prompt to `gpt-6.1-sol` (supports optional `workdir`, `sandbox` [`read-only` | `workspace-write` | `full-access`], `reasoning_effort`, `web_search`, `images`, `timeout`, and `max_retries`).
-- `xingchi_review`: Review uncommitted changes, a branch diff (`base`), or a commit (`commit`) in a Git repository.
+- `xingchi_ask`: Send a prompt to `gpt-6.1-sol` (supports optional `workdir`, `sandbox` [`read-only` | `workspace-write` | `full-access`], `reasoning_effort` [`low` | `medium` | `high` | `xhigh` | `max` | `ultra`], `web_search`, `images`, `timeout` [10–600s; defaults to 120s, or 300s for `max`/`ultra`], and `max_retries`).
+- `xingchi_review`: Review uncommitted changes, a branch diff (`base`), or a commit (`commit`) in a Git repository (also supports `reasoning_effort`, `timeout`, and `max_retries`).
 - `xingchi_models`: List available models from `GET /v1/models`.
 
 Note on resilience & error classification:
