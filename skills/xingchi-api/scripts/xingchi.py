@@ -465,9 +465,25 @@ def get_codex_home() -> Path:
 
 
 def ensure_codex_home() -> Path:
-    """Ensure the isolated CODEX_HOME exists with a secret-free HTTPS config.toml."""
+    """Ensure the isolated CODEX_HOME exists with a hardened, secret-free config.toml."""
     with _CODEX_HOME_LOCK:
-        codex_home = get_codex_home()
+        codex_home = get_codex_home().resolve()
+        home = Path.home().resolve()
+        primary_homes = {(home / ".codex").resolve()}
+        if os.environ.get("CODEX_HOME"):
+            primary_homes.add(Path(os.environ["CODEX_HOME"]).expanduser().resolve())
+        cfg_path = codex_home / "config.toml"
+        if (
+            codex_home in primary_homes
+            or codex_home == home
+            or (cfg_path.exists() and cfg_path.is_symlink())
+        ):
+            raise XingChiError(
+                f"Refusing unsafe isolated CODEX_HOME '{codex_home}'. Use a dedicated private directory.",
+                error_type="security_error",
+                retryable=False,
+            )
+
         codex_home.mkdir(parents=True, exist_ok=True)
         (codex_home / "scratch_cwd").mkdir(parents=True, exist_ok=True)
 
@@ -477,19 +493,41 @@ def ensure_codex_home() -> Path:
             f'model_provider = "OpenAI"\n'
             f'model = "{default_model}"\n'
             f'review_model = "{default_model}"\n'
-            f'web_search = "live"\n\n'
+            f'web_search = "live"\n'
+            f'approval_policy = "never"\n\n'
+            f'[features]\n'
+            f'apps = false\n'
+            f'plugins = false\n'
+            f'hooks = false\n\n'
+            f'[shell_environment_policy]\n'
+            f'inherit = "core"\n'
+            f'exclude = ["*KEY*", "*TOKEN*", "*PASSWORD*", "*SECRET*"]\n\n'
             f'[model_providers.OpenAI]\n'
             f'name = "OpenAI"\n'
             f'base_url = "{base_url}"\n'
             f'model_catalog_url = "{base_url}/models"\n'
             f'wire_api = "responses"\n'
             f'requires_openai_auth = false\n'
+            f'request_max_retries = 0\n'
+            f'stream_max_retries = 0\n'
             f'env_key = "XINGCHI_API_KEY"\n'
             f'http_headers = {{ "x-openai-actor-authorization" = "{ACTOR_HEADER_VALUE}" }}\n'
         )
-        cfg_path = codex_home / "config.toml"
         if not cfg_path.exists() or cfg_path.read_text(encoding="utf-8") != config_text:
-            cfg_path.write_text(config_text, encoding="utf-8")
+            tmp_path: Optional[Path] = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    "w", encoding="utf-8", dir=codex_home, prefix="config_", suffix=".tmp", delete=False
+                ) as tmp:
+                    tmp.write(config_text)
+                    tmp_path = Path(tmp.name)
+                os.replace(tmp_path, cfg_path)
+            finally:
+                if tmp_path is not None and tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
         return codex_home
 
 
@@ -723,12 +761,24 @@ _SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
         "dotenv_secret_assignment",
         re.compile(
-            r"(?im)^\s*(?:XINGCHI_API_KEY|OPENAI_API_KEY|AWS_SECRET_ACCESS_KEY|DATABASE_URL|PRIVATE_KEY)\s*=\s*[\"']?[^\s\"'#]{12,}"
+            r"(?im)^\s*(?:XINGCHI_API_KEY|OPENAI_API_KEY|AWS_SECRET_ACCESS_KEY|DATABASE_URL|PRIVATE_KEY|[A-Z0-9_]*(?:PASSWORD|TOKEN|API_KEY|CLIENT_SECRET))\s*=\s*[\"']?[^\s\"'#]{12,}"
         ),
     ),
 )
 
-_SENSITIVE_DIR_NAMES = {".ssh", ".aws", ".gnupg", ".kube"}
+_SENSITIVE_DIR_NAMES = {".ssh", ".aws", ".gnupg", ".kube", ".codex"}
+
+
+def redact_secrets(text: str, api_key: Optional[str] = None) -> str:
+    """Redact active API key and known secret patterns from diagnostics/logs."""
+    if not text:
+        return text
+    cleaned = text
+    if api_key and len(api_key) >= 12:
+        cleaned = cleaned.replace(api_key, "[redacted]")
+    for _, pattern in _SECRET_PATTERNS:
+        cleaned = pattern.sub("[redacted]", cleaned)
+    return cleaned
 
 
 def scan_prompt_for_secrets(prompt: str, api_key: Optional[str] = None) -> List[str]:
@@ -777,6 +827,12 @@ def validate_writable_workdir(target_dir: Path, sandbox: str) -> None:
             error_type="security_error",
             retryable=False,
         )
+    if any(resolved == parent for parent in home.parents):
+        raise XingChiError(
+            f"Refusing writable sandbox '{sandbox}' on a parent of the home directory: {resolved}",
+            error_type="security_error",
+            retryable=False,
+        )
 
     lower_parts = [p.lower() for p in resolved.parts]
     for bad in _SENSITIVE_DIR_NAMES:
@@ -803,6 +859,13 @@ def validate_writable_workdir(target_dir: Path, sandbox: str) -> None:
         blocked_exact = {Path("/var")}
         blocked_prefixes = (
             Path("/etc"),
+            Path("/boot"),
+            Path("/root"),
+            Path("/dev"),
+            Path("/proc"),
+            Path("/sys"),
+            Path("/lib"),
+            Path("/lib64"),
             Path("/usr"),
             Path("/bin"),
             Path("/sbin"),
@@ -868,6 +931,45 @@ def _fingerprint_file(path: Path) -> str:
         return "unreadable"
 
 
+def scoped_file_hashes(workdir: Path, filenames: List[str]) -> Dict[str, Optional[str]]:
+    """Hash named files directly on disk so gitignored or binary deliverables are verified."""
+    resolved_root = workdir.resolve()
+    evidence: Dict[str, Optional[str]] = {}
+    for raw in filenames:
+        p = Path(raw)
+        if p.is_absolute():
+            full = p.resolve()
+            if not full.is_relative_to(resolved_root):
+                raise XingChiError(
+                    f"Cannot verify allowed_files path outside working directory: {raw}",
+                    error_type="security_error",
+                    retryable=False,
+                )
+            rel_key = full.relative_to(resolved_root).as_posix()
+        else:
+            if ".." in p.parts or ":" in raw:
+                raise XingChiError(
+                    f"Unsafe relative path in allowed_files: {raw}",
+                    error_type="security_error",
+                    retryable=False,
+                )
+            full = (resolved_root / p).resolve()
+            if not full.is_relative_to(resolved_root):
+                raise XingChiError(
+                    f"Cannot verify allowed_files path outside working directory: {raw}",
+                    error_type="security_error",
+                    retryable=False,
+                )
+            rel_key = p.as_posix().lstrip("./")
+        if full.is_dir():
+            continue
+        if full.is_file():
+            evidence[rel_key] = _fingerprint_file(full)
+        else:
+            evidence[rel_key] = None
+    return evidence
+
+
 def _parse_porcelain_z(raw: bytes) -> List[Tuple[str, str]]:
     """Parse NUL-delimited `git status --porcelain=v1 -uall -z` entries."""
     entries: List[Tuple[str, str]] = []
@@ -885,18 +987,30 @@ def _parse_porcelain_z(raw: bytes) -> List[Tuple[str, str]]:
         rel_path = text[3:]
         entries.append((status, rel_path))
         if ("R" in status or "C" in status) and idx < len(tokens):
+            if "R" in status:
+                old_path = tokens[idx].decode("utf-8", errors="replace")
+                if old_path:
+                    entries.append(("D ", old_path))
             idx += 1
     return entries
 
 
 def capture_workspace_snapshot(workdir: Path) -> Optional[Dict[str, str]]:
-    """Capture a light Git working-tree snapshot; returns None outside a Git repo."""
+    """Capture a light Git working-tree snapshot; handles repo subdirectories cleanly."""
     git_bin = shutil.which("git")
     if not git_bin:
         return None
     try:
+        top = subprocess.run(
+            [git_bin, "-C", str(workdir), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            timeout=5,
+        )
+        if top.returncode != 0:
+            return None
+        repo_root = Path(os.fsdecode(top.stdout.rstrip(b"\r\n"))).resolve()
         res = subprocess.run(
-            [git_bin, "-C", str(workdir), "status", "--porcelain=v1", "-uall", "-z"],
+            [git_bin, "-C", str(repo_root), "status", "--porcelain=v1", "-uall", "-z"],
             capture_output=True,
             timeout=5,
         )
@@ -905,10 +1019,16 @@ def capture_workspace_snapshot(workdir: Path) -> Optional[Dict[str, str]]:
     if res.returncode != 0:
         return None
 
+    resolved_wd = workdir.resolve()
     snapshot: Dict[str, str] = {}
     for idx, (status, rel_path) in enumerate(_parse_porcelain_z(res.stdout or b"")):
-        fp = _fingerprint_file(workdir / rel_path) if idx < 500 else "unhashed"
-        snapshot[rel_path.replace("\\", "/")] = f"{status}|{fp}"
+        location = repo_root / rel_path
+        fp = _fingerprint_file(location) if idx < 500 else "unhashed"
+        try:
+            key = Path(os.path.relpath(location, resolved_wd)).as_posix()
+        except ValueError:
+            key = rel_path.replace("\\", "/")
+        snapshot[key] = f"{status}|{fp}"
     return snapshot
 
 
@@ -966,23 +1086,36 @@ def collect_git_change_summary(
     *,
     before_snapshot: Optional[Dict[str, str]] = None,
     allowed_files: Optional[List[str]] = None,
+    scoped_before: Optional[Dict[str, Optional[str]]] = None,
+    watch_files: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Summarize post-run Git changes and flag edits outside allowed_files."""
+    """Summarize post-run Git & named-file changes and flag edits outside allowed_files."""
     after_snapshot = capture_workspace_snapshot(workdir)
+    named_changed: List[str] = []
+    if scoped_before is not None and allowed_files:
+        scoped_after = scoped_file_hashes(workdir, allowed_files)
+        named_changed = sorted(
+            k for k in (set(scoped_before) | set(scoped_after)) if scoped_before.get(k) != scoped_after.get(k)
+        )
+
     if after_snapshot is None:
         return {
             "is_git_repo": False,
-            "changed_files": [],
+            "evidence_source": "named_files" if scoped_before is not None else "unverified",
+            "changed_files": named_changed,
             "out_of_scope_files": [],
             "git_status_short": "",
             "git_diff_stat": "",
         }
 
-    changed_files = (
-        diff_workspace_snapshots(before_snapshot, after_snapshot)
+    git_changed = (
+        diff_workspace_snapshots(
+            before_snapshot, after_snapshot, watch_files=watch_files, workdir=workdir
+        )
         if before_snapshot is not None
         else sorted(after_snapshot.keys())
     )
+    changed_files = sorted(set(git_changed) | set(named_changed))
     out_of_scope: List[str] = []
     if allowed_files:
         normalized_allowed = _normalize_allowed_entries(allowed_files, workdir)
@@ -995,6 +1128,7 @@ def collect_git_change_summary(
     diff_stat = _run_git_text(git_bin, workdir, ["diff", "--stat"]) if git_bin else ""
     return {
         "is_git_repo": True,
+        "evidence_source": "git_and_named_files" if named_changed else "git",
         "changed_files": changed_files,
         "out_of_scope_files": out_of_scope,
         "git_status_short": status_short,
@@ -1042,8 +1176,30 @@ def _extract_reason(text: str, fallback: str) -> str:
 
 
 def _build_codex_env(codex_home: Path, api_key: str) -> Dict[str, str]:
-    """Create a fresh subprocess environment for isolated XingChi execution."""
-    env = os.environ.copy()
+    """Create a minimal, secret-isolated subprocess environment for XingChi execution."""
+    core_keys = (
+        "PATH",
+        "PATHEXT",
+        "SystemRoot",
+        "SystemDrive",
+        "WINDIR",
+        "ComSpec",
+        "OS",
+        "TEMP",
+        "TMP",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+    )
+    env = {k: os.environ[k] for k in core_keys if k in os.environ}
     env["CODEX_HOME"] = str(codex_home)
     env["XINGCHI_API_KEY"] = api_key
     return env
@@ -1072,7 +1228,7 @@ def _run_codex_once(
 
     try:
         proc = subprocess.run(
-            [codex_exe, *args],
+            [codex_exe, "--no-daemon", "-a", "never", *args],
             input=prompt,
             cwd=str(workdir),
             env=env,
@@ -1111,6 +1267,21 @@ def _run_codex_once(
     )
 
     session_id = extract_session_id(stderr)
+    stderr = redact_secrets(stderr, api_key)
+    if output and scan_prompt_for_secrets(output, api_key):
+        return {
+            "ok": False,
+            "returncode": 1,
+            "error_type": "security_error",
+            "retryable": False,
+            "timed_out": False,
+            "stop_reason": None,
+            "reason": "Blocked by Security Gate: credential-like content detected in worker output.",
+            "output": "",
+            "stderr": stderr,
+            "elapsed_s": elapsed,
+            "session_id": session_id,
+        }
     if not timed_out and returncode == 0 and not suspicious_missing_out and (has_out_file or output):
         return {
             "ok": True,
@@ -1118,6 +1289,7 @@ def _run_codex_once(
             "error_type": None,
             "retryable": False,
             "timed_out": False,
+            "stop_reason": None,
             "reason": None,
             "output": output,
             "stderr": stderr,
@@ -1132,14 +1304,22 @@ def _run_codex_once(
         has_out_file=has_out_file,
         timed_out=timed_out,
     )
+    stop_reason: Optional[str] = None
+    if error_type == "transient_network_error":
+        diag = stderr if has_out_file else f"{stderr}\n{output}"
+        if timed_out or re.search(r"timed out|time.?out|\b(?:408|504|524)\b", diag, re.I):
+            stop_reason = "timeout"
+        elif re.search(r"too many requests|rate[ _-]?limit|\b429\b", diag, re.I):
+            stop_reason = "rate_limit"
     return {
         "ok": False,
         "returncode": returncode if returncode is not None else 124,
         "error_type": error_type,
         "retryable": error_type == "transient_network_error",
         "timed_out": timed_out,
-        "reason": reason,
-        "output": output,
+        "stop_reason": stop_reason,
+        "reason": redact_secrets(reason, api_key),
+        "output": "" if error_type != "execution_error" else redact_secrets(output, api_key),
         "stderr": stderr,
         "elapsed_s": elapsed,
         "session_id": session_id,
@@ -1298,6 +1478,7 @@ def _run_codex_command(
                 "attempt_history": attempt_history,
                 "final_reasoning_effort": active_effort,
                 "effort_fallbacks": effort_fallbacks,
+                "stop_reason": res.get("stop_reason"),
                 "reason": res.get("reason"),
                 "output": res.get("output", ""),
                 "stderr": res.get("stderr", ""),
@@ -1450,10 +1631,92 @@ def _resolve_resume_sandbox_args(sandbox: str) -> List[str]:
     return ["-c", 'sandbox_mode="read-only"']
 
 
+def matches_schema(value: Any, schema: Dict[str, Any]) -> bool:
+    """Validate a decoded JSON value strictly against one of _RESPONSE_SCHEMAS."""
+    kind = schema["type"]
+    if kind == "object":
+        return (
+            isinstance(value, dict)
+            and set(value.keys()) == set(schema["required"])
+            and all(matches_schema(value[k], spec) for k, spec in schema["properties"].items())
+        )
+    if kind == "array":
+        return isinstance(value, list) and all(matches_schema(item, schema["items"]) for item in value)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    return isinstance(value, str) and ("enum" not in schema or value in schema["enum"])
+
+
+def _output_semantic_error(
+    parsed: Dict[str, Any], *, mode: str, workspace_changes: Optional[Dict[str, Any]]
+) -> Optional[str]:
+    """Return an actionable rejection reason when schema-valid worker output fails acceptance checks."""
+    if mode == "execute":
+        if parsed["blockers"]:
+            return f"Worker execution reported blockers; first blocker: {parsed['blockers'][0]}"
+        for check in parsed["checks"]:
+            if not check["passed"]:
+                return f"Worker verification check failed ({check['command']}): {check['summary']}"
+        if parsed["status"] != "completed":
+            return f"Worker execution status is '{parsed['status']}'; expected 'completed'."
+        if not parsed["checks"]:
+            return "Worker execution reported no verification checks; run and report at least one check."
+        for idx, check in enumerate(parsed["checks"], start=1):
+            if not check["command"].strip():
+                return f"Verification check #{idx} has a blank command; report the exact command run."
+            if not check["summary"].strip():
+                return f"Verification check #{idx} ({check['command']}) has a blank summary."
+
+        changes = workspace_changes or {}
+        if changes.get("out_of_scope_files"):
+            return "Observed changes include out-of-scope files: " + ", ".join(changes["out_of_scope_files"])
+        if changes.get("evidence_source") == "unverified" and parsed["changed_files"]:
+            return "Missing before/after disk evidence for claimed edits. Pass explicit allowed_files."
+        if changes.get("is_git_repo") or changes.get("evidence_source") in ("named_files", "git_and_named_files"):
+            reported = {_normalize_rel_path(item["path"]) for item in parsed["changed_files"]}
+            observed = {_normalize_rel_path(path) for path in changes.get("changed_files", [])}
+            if reported != observed:
+                details = []
+                if reported - observed:
+                    details.append("reported but not observed: " + ", ".join(sorted(reported - observed)))
+                if observed - reported:
+                    details.append("observed but not reported: " + ", ".join(sorted(observed - reported)))
+                return "Reported changed_files differ from observed workspace changes; " + "; ".join(details)
+    elif mode == "review":
+        if parsed["verdict"] == "pass" and parsed["findings"]:
+            return "Worker review reported 'pass' with non-empty findings; resolve or report 'issues_found'."
+        if parsed["verdict"] == "issues_found" and not parsed["findings"]:
+            return "Worker review reported 'issues_found' without findings; provide findings or report 'pass'."
+    return None
+
+
 def _apply_output_cap(
     res: Dict[str, Any], *, codex_home: Path, max_chars: int, mode: str
 ) -> None:
-    """Truncate oversized output in place and store archive metadata."""
+    """Validate structured JSON output semantics, truncate oversized text, and archive full logs."""
+    if res.get("ok") and mode in _RESPONSE_SCHEMAS:
+        try:
+            parsed = json.loads(res.get("output", ""))
+        except ValueError:
+            parsed = None
+        if not matches_schema(parsed, _RESPONSE_SCHEMAS[mode]):
+            res.update(
+                ok=False,
+                returncode=1,
+                error_type="execution_error",
+                reason="Worker final message did not satisfy the requested output schema.",
+            )
+        else:
+            sem_err = _output_semantic_error(
+                parsed, mode=mode, workspace_changes=res.get("workspace_changes")
+            )
+            if sem_err:
+                res.update(
+                    ok=False,
+                    returncode=1,
+                    error_type="execution_error",
+                    reason=sem_err[:800],
+                )
     compact_out, truncated, archive_path = truncate_and_archive_output(
         res.get("output", ""), codex_home=codex_home, max_chars=max_chars
     )
@@ -1520,9 +1783,21 @@ def run_codex_ask(
         )
     validate_writable_workdir(target_dir, sandbox)
 
+    if mode in {"plan", "review"} and (sandbox != "read-only" or resume_id or persist_session):
+        raise XingChiError(
+            f"response_mode='{mode}' requires a fresh read-only worker (no writable sandbox or session resume).",
+            error_type="security_error",
+            retryable=False,
+        )
+
     writable = sandbox in ("workspace-write", "full-access")
     do_snapshot = snapshot_fn or capture_workspace_snapshot
     initial_snapshot = do_snapshot(target_dir) if writable else None
+    scoped_before = (
+        scoped_file_hashes(target_dir, allowed_files)
+        if writable and allowed_files and (runner_fn is None or snapshot_fn is not None)
+        else None
+    )
 
     with tempfile.TemporaryDirectory(prefix="xingchi_out_") as tmp_dir:
         out_file = Path(tmp_dir) / "last_message.txt"
@@ -1596,7 +1871,11 @@ def run_codex_ask(
         res["reasoning_effort"] = res.get("final_reasoning_effort") or effective_effort
         if writable and (runner_fn is None or snapshot_fn is not None):
             res["workspace_changes"] = collect_git_change_summary(
-                target_dir, before_snapshot=initial_snapshot, allowed_files=allowed_files
+                target_dir,
+                before_snapshot=initial_snapshot,
+                allowed_files=allowed_files,
+                scoped_before=scoped_before,
+                watch_files=watch_files,
             )
         _apply_output_cap(res, codex_home=codex_home, max_chars=effective_max_chars, mode=mode)
         return res
@@ -2038,6 +2317,9 @@ def run_codex_batch(
                 "partial_writes_detected": bool(res.get("partial_writes_detected")),
                 "partial_changed_files": res.get("partial_changed_files") or [],
                 "deadline_exceeded": bool(res.get("deadline_exceeded")),
+                "stop_reason": res.get("stop_reason"),
+                "effort_fallbacks": res.get("effort_fallbacks") or [],
+                "skipped": False,
             }
         except XingChiError as exc:
             return {
@@ -2057,19 +2339,61 @@ def run_codex_batch(
                 "partial_writes_detected": False,
                 "partial_changed_files": [],
                 "deadline_exceeded": False,
+                "stop_reason": None,
+                "effort_fallbacks": [],
+                "skipped": False,
             }
 
+    # Ramp parallel waves (start at min(4, worker_count), double after clean wave; pause on rate_limit).
     ordered_results: List[Optional[Dict[str, Any]]] = [None] * len(validated_tasks)
+    batch_stop_reason: Optional[str] = None
+    wave_width = min(4, worker_count)
+    cursor = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
-        future_map = {
-            pool.submit(_run_one, idx, task): idx for idx, task in enumerate(validated_tasks)
-        }
-        for future in concurrent.futures.as_completed(future_map):
-            idx = future_map[future]
-            ordered_results[idx] = future.result()
+        while cursor < len(validated_tasks):
+            wave_slice = list(enumerate(validated_tasks[cursor : cursor + wave_width], start=cursor))
+            future_map = {
+                pool.submit(_run_one, idx - cursor, task): idx for idx, task in wave_slice
+            }
+            wave_results: List[Dict[str, Any]] = []
+            for future in concurrent.futures.as_completed(future_map):
+                idx = future_map[future]
+                item = future.result()
+                ordered_results[idx] = item
+                wave_results.append(item)
+            cursor += len(wave_slice)
+            hit_rate_limit = any(r.get("stop_reason") == "rate_limit" for r in wave_results)
+            if hit_rate_limit and cursor < len(validated_tasks):
+                batch_stop_reason = "rate_limit"
+                for rem_idx in range(cursor, len(validated_tasks)):
+                    rem_task = validated_tasks[rem_idx]
+                    ordered_results[rem_idx] = {
+                        "id": rem_task["id"],
+                        "ok": False,
+                        "error_type": "transient_network_error",
+                        "reason": "Skipped remaining wave after upstream rate_limit (HTTP 429).",
+                        "model": rem_task.get("model") or model or get_default_model(),
+                        "reasoning_effort": rem_task.get("reasoning_effort") or reasoning_effort,
+                        "response_mode": rem_task.get("response_mode") or default_mode,
+                        "attempts": 0,
+                        "elapsed_s": 0.0,
+                        "output": "",
+                        "output_truncated": False,
+                        "full_output_path": None,
+                        "session_id": None,
+                        "partial_writes_detected": False,
+                        "partial_changed_files": [],
+                        "deadline_exceeded": False,
+                        "stop_reason": "rate_limit",
+                        "effort_fallbacks": [],
+                        "skipped": True,
+                    }
+                break
+            wave_width = min(worker_count, wave_width * 2)
 
     final_results: List[Dict[str, Any]] = [r for r in ordered_results if r is not None]
     succeeded = sum(1 for r in final_results if r["ok"])
+    skipped_count = sum(1 for r in final_results if r.get("skipped"))
     failed = len(final_results) - succeeded
     all_tasks_ok = failed == 0
 
@@ -2104,12 +2428,14 @@ def run_codex_batch(
                 f"Skipped post-batch verification because {failed} task(s) failed."
             )
 
-    overall_ok = all_tasks_ok and all_checks_passed
+    overall_ok = all_tasks_ok and all_checks_passed and not all_out_of_scope
     return {
         "ok": overall_ok,
         "total_tasks": len(final_results),
         "succeeded_tasks": succeeded,
         "failed_tasks": failed,
+        "skipped_tasks": skipped_count,
+        "stop_reason": batch_stop_reason,
         "max_concurrency": worker_count,
         "elapsed_s": round(clock_fn() - started, 2),
         "all_checks_passed": all_checks_passed,

@@ -835,6 +835,176 @@ class XingChiTests(unittest.TestCase):
         self.assertEqual(ask_props["timeout"]["maximum"], 1500)
         self.assertEqual(ask_props["overall_deadline"]["maximum"], 1740)
 
+    def test_semantic_acceptance_checks_and_gitignored_binary_evidence(self) -> None:
+        codex_home = xingchi.ensure_codex_home()
+
+        def make_exec(paths=(), **overrides):
+            return {
+                "status": "completed",
+                "blockers": [],
+                "changed_files": [{"path": p, "summary": "Updated."} for p in paths],
+                "security_flags": [],
+                "checks": [{"command": "python -m unittest", "passed": True, "summary": "5 passed"}],
+                **overrides,
+            }
+
+        # Incomplete/invalid execute reports must be rejected
+        for bad_override in (
+            {"status": "partial"},
+            {"blockers": ["Missing fixture"]},
+            {"checks": []},
+            {"checks": [{"command": "pytest", "passed": False, "summary": "1 failed"}]},
+            {"checks": [{"command": " ", "passed": True, "summary": "ok"}]},
+            {"checks": [{"command": "pytest", "passed": True, "summary": ""}]},
+        ):
+            res = {
+                "ok": True,
+                "returncode": 0,
+                "output": json.dumps(make_exec(["a.py"], **bad_override)),
+                "workspace_changes": {"is_git_repo": True, "changed_files": ["a.py"], "out_of_scope_files": []},
+            }
+            xingchi._apply_output_cap(res, codex_home=codex_home, max_chars=12000, mode="execute")
+            self.assertFalse(res["ok"], f"Expected failure for {bad_override}")
+
+        # Reported vs observed mismatch rejected; exact match accepted
+        res_mismatch = {
+            "ok": True,
+            "returncode": 0,
+            "output": json.dumps(make_exec(["a.py"])),
+            "workspace_changes": {"is_git_repo": True, "changed_files": ["b.py"], "out_of_scope_files": []},
+        }
+        xingchi._apply_output_cap(res_mismatch, codex_home=codex_home, max_chars=12000, mode="execute")
+        self.assertFalse(res_mismatch["ok"])
+        self.assertIn("differ from observed", res_mismatch["reason"])
+
+        # Contradictory review verdict vs findings rejected
+        finding = {"severity": "high", "location": "a.py:1", "issue": "Bug", "fix": "Fix"}
+        for verdict, findings, expected in (
+            ("pass", [finding], False),
+            ("issues_found", [], False),
+            ("pass", [], True),
+            ("issues_found", [finding], True),
+        ):
+            res_rev = {
+                "ok": True,
+                "returncode": 0,
+                "output": json.dumps({"verdict": verdict, "findings": findings, "summary": "Done."}),
+            }
+            xingchi._apply_output_cap(res_rev, codex_home=codex_home, max_chars=12000, mode="review")
+            self.assertEqual(res_rev["ok"], expected)
+
+        # Gitignored/binary deliverable verified via scoped_file_hashes
+        repo = self.tmp_path / "bin_repo"
+        repo.mkdir()
+        artifact = repo / "report.xlsx"
+        artifact.write_bytes(b"v1-bytes")
+        with patch.object(xingchi, "find_codex_exe", return_value="codex"):
+            def write_artifact(*_a, **_k):
+                artifact.write_bytes(b"v2-bytes")
+                return {
+                    "ok": True, "returncode": 0, "error_type": None, "retryable": False,
+                    "timed_out": False, "stop_reason": None, "reason": None,
+                    "output": json.dumps(make_exec(["report.xlsx"])), "stderr": "",
+                    "session_id": None, "elapsed_s": 0.1,
+                }
+            res_bin = xingchi.run_codex_ask(
+                "Update report.xlsx",
+                workdir=str(repo),
+                sandbox="full-access",
+                response_mode="execute",
+                allowed_files=["report.xlsx"],
+                runner_fn=write_artifact,
+                snapshot_fn=xingchi.capture_workspace_snapshot,
+            )
+        self.assertTrue(res_bin["ok"], res_bin.get("reason"))
+        self.assertEqual(res_bin["workspace_changes"]["changed_files"], ["report.xlsx"])
+
+    def test_hardened_env_output_redaction_and_readonly_plan_review_policy(self) -> None:
+        # Subprocess env strips unrelated host secrets
+        os.environ["OPENAI_API_KEY"] = "sk-unrelated-host-secret-000000000000000"
+        os.environ["AWS_SECRET_ACCESS_KEY"] = "aws-secret-value"
+        env = xingchi._build_codex_env(self.tmp_path / "ch", "sk-active-key-00000000000000000")
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+        self.assertEqual(env["XINGCHI_API_KEY"], "sk-active-key-00000000000000000")
+
+        # Redaction strips keys
+        redacted = xingchi.redact_secrets("Leaked ghp_abcdefghijklmnopqrstuvwxyz123456 here")
+        self.assertNotIn("ghp_abcdefghijklmnopqrstuvwxyz123456", redacted)
+        self.assertIn("[redacted]", redacted)
+
+        # ensure_codex_home refuses primary ~/.codex
+        os.environ["XINGCHI_CODEX_HOME"] = str(Path.home() / ".codex")
+        with self.assertRaises(xingchi.XingChiError) as ctx:
+            xingchi.ensure_codex_home()
+        self.assertEqual(ctx.exception.error_type, "security_error")
+        os.environ["XINGCHI_CODEX_HOME"] = str(self.tmp_path / "codex_home")
+
+        # plan / review enforce fresh read-only workers
+        repo = self.tmp_path / "repo_ro"
+        repo.mkdir()
+        for bad_kwargs in (
+            {"response_mode": "plan", "sandbox": "full-access"},
+            {"response_mode": "review", "persist_session": True},
+            {"response_mode": "plan", "resume_session_id": "11111111-2222-3333-4444-555555555555"},
+        ):
+            with self.assertRaises(xingchi.XingChiError) as ctx:
+                xingchi.run_codex_ask("check", workdir=str(repo), **bad_kwargs)
+            self.assertEqual(ctx.exception.error_type, "security_error")
+
+    def test_batch_wave_ramp_and_stop_on_rate_limit(self) -> None:
+        repo = self.tmp_path / "repo_wave"
+        repo.mkdir()
+        called_prompts = []
+
+        def wave_runner(_args, *, prompt, **_kwargs):
+            called_prompts.append(prompt)
+            if prompt == "task-3":
+                return {
+                    "ok": False,
+                    "returncode": 1,
+                    "error_type": "transient_network_error",
+                    "retryable": True,
+                    "timed_out": False,
+                    "stop_reason": "rate_limit",
+                    "reason": "HTTP 429 Too Many Requests",
+                    "output": "",
+                    "stderr": "429 Too Many Requests",
+                    "session_id": None,
+                    "elapsed_s": 0.05,
+                }
+            return {
+                "ok": True,
+                "returncode": 0,
+                "error_type": None,
+                "retryable": False,
+                "timed_out": False,
+                "stop_reason": None,
+                "reason": None,
+                "output": f"done:{prompt}",
+                "stderr": "",
+                "session_id": None,
+                "elapsed_s": 0.05,
+            }
+
+        tasks = [{"id": f"t{i}", "prompt": f"task-{i}"} for i in range(1, 7)]
+        with patch.object(xingchi, "find_codex_exe", return_value="codex"):
+            res = xingchi.run_codex_batch(
+                tasks,
+                workdir=str(repo),
+                sandbox="read-only",
+                max_concurrency=8,
+                max_retries=0,
+                stagger_delay=0.0,
+                runner_fn=wave_runner,
+            )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["stop_reason"], "rate_limit")
+        self.assertEqual(res["skipped_tasks"], 2)
+        self.assertEqual(len(called_prompts), 4)
+        self.assertTrue(res["results"][4]["skipped"])
+        self.assertTrue(res["results"][5]["skipped"])
+
 
 if __name__ == "__main__":
     unittest.main()

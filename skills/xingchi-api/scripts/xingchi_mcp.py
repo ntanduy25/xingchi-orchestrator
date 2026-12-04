@@ -14,7 +14,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import xingchi  # noqa: E402
 
-SERVER_INFO = {"name": "xingchi-gpt", "version": "1.4.0"}
+SERVER_INFO = {"name": "xingchi-gpt", "version": "1.5.0"}
 SUPPORTED_PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 
 _REASONING_EFFORT_PROP = {
@@ -653,6 +653,12 @@ def _format_batch_result(
                 entry["partial_changed_files"] = item.get("partial_changed_files") or []
             if item.get("deadline_exceeded"):
                 entry["deadline_exceeded"] = True
+        if item.get("skipped"):
+            entry["skipped"] = True
+        if item.get("stop_reason"):
+            entry["stop_reason"] = item["stop_reason"]
+        if item.get("effort_fallbacks"):
+            entry["effort_fallbacks"] = item["effort_fallbacks"]
         compact_items.append(entry)
 
     payload: Dict[str, Any] = {
@@ -660,11 +666,14 @@ def _format_batch_result(
         "total_tasks": res.get("total_tasks", len(compact_items)),
         "succeeded_tasks": res.get("succeeded_tasks", 0),
         "failed_tasks": res.get("failed_tasks", 0),
+        "skipped_tasks": res.get("skipped_tasks", 0),
         "max_concurrency": res.get("max_concurrency", 1),
         "elapsed_s": res.get("elapsed_s", 0.0),
         "all_checks_passed": bool(res.get("all_checks_passed", True)),
         "results": compact_items,
     }
+    if res.get("stop_reason"):
+        payload["stop_reason"] = res["stop_reason"]
     if res.get("verification_results"):
         payload["verification_results"] = res["verification_results"]
     if res.get("verification_skipped_reason"):
