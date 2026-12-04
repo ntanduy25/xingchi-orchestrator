@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -36,6 +38,10 @@ class XingChiTests(unittest.TestCase):
             "XINGCHI_REVIEW_EFFORT",
             "XINGCHI_OVERALL_DEADLINE",
             "XINGCHI_MAX_OUTPUT_CHARS",
+            "XINGCHI_MAX_CONCURRENCY",
+            "XINGCHI_DEEP_ATTEMPT_TIMEOUT",
+            "XINGCHI_ATTEMPT_TIMEOUT",
+            "XINGCHI_TIMEOUT_FALLBACK_EFFORT",
         ):
             os.environ.pop(k, None)
 
@@ -55,8 +61,8 @@ class XingChiTests(unittest.TestCase):
         self.assertEqual(xingchi.resolve_reasoning_effort("low", role="plan"), "low")
 
         self.assertEqual(xingchi.resolve_attempt_timeout(None, "high"), 120)
-        self.assertEqual(xingchi.resolve_attempt_timeout(None, "max"), 300)
-        self.assertEqual(xingchi.resolve_attempt_timeout(None, "ultra"), 300)
+        self.assertEqual(xingchi.resolve_attempt_timeout(None, "max"), 900)
+        self.assertEqual(xingchi.resolve_attempt_timeout(None, "ultra"), 900)
         self.assertEqual(xingchi.resolve_attempt_timeout(90, "ultra"), 90)
 
         with self.assertRaises(xingchi.XingChiError) as ctx:
@@ -436,6 +442,398 @@ class XingChiTests(unittest.TestCase):
                 }
             )
             self.assertIn("[xingchi_meta]", txt_resp["result"]["content"][0]["text"])
+
+    def test_max_concurrency_and_verify_command_security(self) -> None:
+        self.assertEqual(xingchi.resolve_max_concurrency(None), xingchi.DEFAULT_MAX_CONCURRENCY)
+        os.environ["XINGCHI_MAX_CONCURRENCY"] = "8"
+        self.assertEqual(xingchi.resolve_max_concurrency(None), 8)
+        os.environ["XINGCHI_MAX_CONCURRENCY"] = "99"
+        self.assertEqual(xingchi.resolve_max_concurrency(None), xingchi.MAX_ALLOWED_CONCURRENCY)
+        self.assertEqual(xingchi.resolve_max_concurrency(6), 6)
+
+        for bad in (0, 9, True):
+            with self.assertRaises(xingchi.XingChiError) as ctx:
+                xingchi.resolve_max_concurrency(bad)
+            self.assertEqual(ctx.exception.error_type, "config_error")
+
+        self.assertEqual(
+            xingchi.validate_verify_command("python -m unittest discover -s tests -v"),
+            "python -m unittest discover -s tests -v",
+        )
+        for dangerous in (
+            "rm -rf /tmp/foo",
+            "Remove-Item -Path . -Recurse -Force",
+            "git reset --hard HEAD~1",
+            "git push origin main",
+        ):
+            with self.subTest(cmd=dangerous):
+                with self.assertRaises(xingchi.XingChiError) as ctx:
+                    xingchi.validate_verify_command(dangerous)
+                self.assertEqual(ctx.exception.error_type, "security_error")
+
+    def test_batch_disjoint_writable_ownership_validation(self) -> None:
+        repo = self.tmp_path / "repo"
+        repo.mkdir()
+
+        # Parallel read-only tasks without allowed_files -> allowed
+        ro_tasks = xingchi.validate_batch_tasks(
+            [{"prompt": "inspect A"}, {"prompt": "inspect B"}],
+            default_workdir=repo,
+            default_sandbox="read-only",
+        )
+        self.assertEqual([t["id"] for t in ro_tasks], ["task-1", "task-2"])
+
+        # Parallel writable tasks missing allowed_files -> rejected
+        with self.assertRaises(xingchi.XingChiError) as ctx:
+            xingchi.validate_batch_tasks(
+                [{"id": "w1", "prompt": "edit a"}, {"id": "w2", "prompt": "edit b", "allowed_files": ["b.py"]}],
+                default_workdir=repo,
+                default_sandbox="full-access",
+            )
+        self.assertEqual(ctx.exception.error_type, "config_error")
+
+        # Parallel writable tasks overlapping exact file or parent/child dir -> rejected
+        for overlap_pair in (
+            (["src/a.py"], ["src/a.py"]),
+            (["src"], ["src/a.py"]),
+            (["src/a.py"], ["src"]),
+        ):
+            with self.assertRaises(xingchi.XingChiError) as ctx:
+                xingchi.validate_batch_tasks(
+                    [
+                        {"id": "w1", "prompt": "edit 1", "allowed_files": overlap_pair[0]},
+                        {"id": "w2", "prompt": "edit 2", "allowed_files": overlap_pair[1]},
+                    ],
+                    default_workdir=repo,
+                    default_sandbox="full-access",
+                )
+            self.assertEqual(ctx.exception.error_type, "config_error")
+
+        # Disjoint allowed_files -> allowed
+        ok_tasks = xingchi.validate_batch_tasks(
+            [
+                {"id": "w1", "prompt": "edit 1", "allowed_files": ["src/a.py"]},
+                {"id": "w2", "prompt": "edit 2", "allowed_files": ["src/b.py"]},
+            ],
+            default_workdir=repo,
+            default_sandbox="full-access",
+        )
+        self.assertEqual(len(ok_tasks), 2)
+
+    def test_scoped_watch_files_prevents_sibling_dirty_abort(self) -> None:
+        workdir = self.tmp_path / "repo"
+        workdir.mkdir()
+        out_file = self.tmp_path / "out.txt"
+
+        # Sibling changes a.py while this worker watches only b.py -> must retry and succeed
+        snaps = iter([{}, {"a.py": "M |sibling_edit"}, {"a.py": "M |sibling_edit"}])
+        calls = {"n": 0}
+
+        def flaky_runner(*_args, **_kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {
+                    "ok": False,
+                    "returncode": 1,
+                    "error_type": "transient_network_error",
+                    "retryable": True,
+                    "reason": "timeout",
+                    "output": "",
+                    "stderr": "",
+                    "session_id": None,
+                    "elapsed_s": 0.1,
+                }
+            return {
+                "ok": True,
+                "returncode": 0,
+                "error_type": None,
+                "retryable": False,
+                "reason": None,
+                "output": "ok-after-retry",
+                "stderr": "",
+                "session_id": None,
+                "elapsed_s": 0.1,
+            }
+
+        with patch.object(xingchi, "find_codex_exe", return_value="codex"):
+            res = xingchi._run_codex_command(
+                ["exec"],
+                prompt="edit b.py",
+                workdir=workdir,
+                out_file=out_file,
+                timeout=30,
+                writable=True,
+                watch_files=["b.py"],
+                max_retries=2,
+                base_delay=0.0,
+                sleep_fn=lambda _d: None,
+                ping_fn=lambda _t: (True, None, "ok"),
+                runner_fn=flaky_runner,
+                snapshot_fn=lambda _wd: next(snaps),
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(calls["n"], 2)
+
+    def test_run_codex_batch_parallel_execution_and_verify_gate(self) -> None:
+        repo = self.tmp_path / "repo"
+        repo.mkdir()
+        barrier = threading.Barrier(3, timeout=3.0)
+        lock = threading.Lock()
+        active_peak = {"cur": 0, "max": 0}
+
+        def parallel_runner(args, *, prompt, **_kwargs):
+            with lock:
+                active_peak["cur"] += 1
+                active_peak["max"] = max(active_peak["max"], active_peak["cur"])
+            barrier.wait()
+            time.sleep(0.05)
+            with lock:
+                active_peak["cur"] -= 1
+            return {
+                "ok": True,
+                "returncode": 0,
+                "error_type": None,
+                "retryable": False,
+                "reason": None,
+                "output": json.dumps({"objective": prompt, "out_of_scope": [], "target_files": [], "steps": ["s1"], "security_flags": [], "verification_commands": [], "open_questions": []}),
+                "stderr": "",
+                "session_id": None,
+                "elapsed_s": 0.05,
+            }
+
+        verify_calls = []
+
+        def fake_verify(cmd, wd, timeout):
+            verify_calls.append(cmd)
+            return {"command": cmd, "returncode": 0, "passed": True, "elapsed_s": 0.01, "output_tail": "OK"}
+
+        with patch.object(xingchi, "find_codex_exe", return_value="codex"):
+            res = xingchi.run_codex_batch(
+                [
+                    {"id": "mod-a", "prompt": "explore A"},
+                    {"id": "mod-b", "prompt": "explore B"},
+                    {"id": "mod-c", "prompt": "explore C"},
+                ],
+                workdir=str(repo),
+                sandbox="read-only",
+                response_mode="plan",
+                max_concurrency=4,
+                stagger_delay=0.0,
+                verify_commands=["python -m unittest"],
+                runner_fn=parallel_runner,
+                cmd_runner_fn=fake_verify,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(active_peak["max"], 3)
+        self.assertEqual([r["id"] for r in res["results"]], ["mod-a", "mod-b", "mod-c"])
+        self.assertTrue(res["all_checks_passed"])
+        self.assertEqual(verify_calls, ["python -m unittest"])
+
+        # Failing verify_command must mark overall batch ok=False
+        def fail_verify(cmd, wd, timeout):
+            return {"command": cmd, "returncode": 1, "passed": False, "elapsed_s": 0.01, "output_tail": "FAIL"}
+
+        with patch.object(xingchi, "find_codex_exe", return_value="codex"):
+            res_fail = xingchi.run_codex_batch(
+                [{"id": "t1", "prompt": "check"}],
+                workdir=str(repo),
+                sandbox="read-only",
+                stagger_delay=0.0,
+                verify_commands=["pytest -q"],
+                runner_fn=lambda *_a, **_k: {
+                    "ok": True, "returncode": 0, "error_type": None, "retryable": False,
+                    "reason": None, "output": "done", "stderr": "", "session_id": None, "elapsed_s": 0.01,
+                },
+                cmd_runner_fn=fail_verify,
+            )
+        self.assertFalse(res_fail["ok"])
+        self.assertFalse(res_fail["all_checks_passed"])
+        self.assertEqual(res_fail["succeeded_tasks"], 1)
+
+    def test_mcp_xingchi_batch_and_cli_parser(self) -> None:
+        list_resp = xingchi_mcp.handle_request({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
+        tools = {t["name"]: t for t in list_resp["result"]["tools"]}
+        self.assertIn("xingchi_batch", tools)
+        batch_props = tools["xingchi_batch"]["inputSchema"]["properties"]
+        self.assertEqual(batch_props["max_concurrency"]["maximum"], xingchi.MAX_ALLOWED_CONCURRENCY)
+        self.assertIn("verify_commands", batch_props)
+
+        # Invalid max_concurrency -> config_error
+        bad_conc = xingchi_mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "xingchi_batch",
+                    "arguments": {"tasks": [{"prompt": "hi"}], "max_concurrency": 99},
+                },
+            }
+        )
+        self.assertTrue(bad_conc["result"]["isError"])
+        self.assertEqual(json.loads(bad_conc["result"]["content"][0]["text"])["error_type"], "config_error")
+
+        # Dangerous verify_commands -> security_error
+        bad_verify = xingchi_mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "xingchi_batch",
+                    "arguments": {
+                        "tasks": [{"prompt": "hi"}],
+                        "verify_commands": ["rm -rf /tmp/x"],
+                    },
+                },
+            }
+        )
+        self.assertTrue(bad_verify["result"]["isError"])
+        self.assertEqual(json.loads(bad_verify["result"]["content"][0]["text"])["error_type"], "security_error")
+
+        # CLI batch parser check
+        parser = xingchi.build_parser()
+        parsed = parser.parse_args(
+            [
+                "batch",
+                "--tasks-json",
+                '[{"prompt":"hi"}]',
+                "--max-concurrency",
+                "6",
+                "--effort",
+                "ultra",
+                "--mode",
+                "plan",
+                "--verify-cmd",
+                "python -m unittest",
+            ]
+        )
+        self.assertEqual(parsed.command, "batch")
+        self.assertEqual(parsed.max_concurrency, 6)
+        self.assertEqual(parsed.effort, "ultra")
+        self.assertEqual(parsed.verify_cmd, ["python -m unittest"])
+
+    def test_timeout_effort_fallback_and_futile_retry_guard(self) -> None:
+        # 1. Default fallback chain & env overrides
+        self.assertEqual(xingchi.resolve_timeout_fallback_effort("ultra"), "max")
+        self.assertEqual(xingchi.resolve_timeout_fallback_effort("max"), "xhigh")
+        self.assertIsNone(xingchi.resolve_timeout_fallback_effort("high"))
+        os.environ["XINGCHI_TIMEOUT_FALLBACK_EFFORT"] = "none"
+        self.assertIsNone(xingchi.resolve_timeout_fallback_effort("ultra"))
+        os.environ["XINGCHI_TIMEOUT_FALLBACK_EFFORT"] = "xhigh"
+        self.assertEqual(xingchi.resolve_timeout_fallback_effort("ultra"), "xhigh")
+        self.assertIsNone(xingchi.resolve_timeout_fallback_effort("xhigh"))
+        os.environ.pop("XINGCHI_TIMEOUT_FALLBACK_EFFORT", None)
+
+        # 2. Genuine timeout on ultra -> steps down to max when gateway ping is healthy
+        workdir = self.tmp_path / "repo"
+        workdir.mkdir()
+        out_file = self.tmp_path / "out.txt"
+        seen_args = []
+        now = {"t": 1000.0}
+
+        def timeout_then_ok(args, **_kwargs):
+            seen_args.append(list(args))
+            if len(seen_args) == 1:
+                now["t"] += 900.0
+                return {
+                    "ok": False,
+                    "returncode": 124,
+                    "error_type": "transient_network_error",
+                    "retryable": True,
+                    "timed_out": True,
+                    "reason": "Codex request timed out waiting for XingChi response.",
+                    "output": "",
+                    "stderr": "",
+                    "session_id": None,
+                    "elapsed_s": 900.0,
+                }
+            return {
+                "ok": True,
+                "returncode": 0,
+                "error_type": None,
+                "retryable": False,
+                "timed_out": False,
+                "reason": None,
+                "output": "succeeded-on-max",
+                "stderr": "",
+                "session_id": None,
+                "elapsed_s": 45.0,
+            }
+
+        with patch.object(xingchi, "find_codex_exe", return_value="codex"):
+            res = xingchi._run_codex_command(
+                ["exec", "-c", 'model_reasoning_effort="ultra"', "-"],
+                prompt="solve",
+                workdir=workdir,
+                out_file=out_file,
+                timeout=900,
+                current_effort="ultra",
+                overall_deadline=1680,
+                max_retries=2,
+                base_delay=0.0,
+                sleep_fn=lambda _d: None,
+                ping_fn=lambda _t: (True, None, "ok"),
+                runner_fn=timeout_then_ok,
+                clock_fn=lambda: now["t"],
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["attempts"], 2)
+        self.assertEqual(res["final_reasoning_effort"], "max")
+        self.assertEqual(res["effort_fallbacks"], ["ultra->max"])
+        self.assertIn('model_reasoning_effort="max"', seen_args[1])
+
+        # 3. Futile shorter-window retry guard when fallback is disabled
+        os.environ["XINGCHI_TIMEOUT_FALLBACK_EFFORT"] = "none"
+        now2 = {"t": 2000.0}
+        calls = {"n": 0}
+
+        def always_timeout(_args, **_kwargs):
+            calls["n"] += 1
+            now2["t"] += 300.0
+            return {
+                "ok": False,
+                "returncode": 124,
+                "error_type": "transient_network_error",
+                "retryable": True,
+                "timed_out": True,
+                "reason": "Codex request timed out waiting for XingChi response.",
+                "output": "",
+                "stderr": "",
+                "session_id": None,
+                "elapsed_s": 300.0,
+            }
+
+        with patch.object(xingchi, "find_codex_exe", return_value="codex"):
+            res_skip = xingchi._run_codex_command(
+                ["exec", "-c", 'model_reasoning_effort="ultra"', "-"],
+                prompt="solve",
+                workdir=workdir,
+                out_file=out_file,
+                timeout=300,
+                current_effort="ultra",
+                overall_deadline=540,
+                max_retries=3,
+                base_delay=0.0,
+                sleep_fn=lambda _d: None,
+                ping_fn=lambda _t: (True, None, "ok"),
+                runner_fn=always_timeout,
+                clock_fn=lambda: now2["t"],
+            )
+        self.assertFalse(res_skip["ok"])
+        self.assertEqual(calls["n"], 1)
+        self.assertTrue(res_skip["deadline_exceeded"])
+        self.assertTrue(res_skip["retries_exhausted"])
+        self.assertIn("skipping futile retry", res_skip["reason"])
+
+        # 4. MCP config & tool schema bounds match raised 1800s ceiling
+        mcp_cfg = json.loads((PLUGIN_ROOT / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(mcp_cfg["mcpServers"]["gpt"]["timeoutSeconds"], 1800)
+        list_resp = xingchi_mcp.handle_request({"jsonrpc": "2.0", "id": 20, "method": "tools/list"})
+        tools = {t["name"]: t for t in list_resp["result"]["tools"]}
+        ask_props = tools["xingchi_ask"]["inputSchema"]["properties"]
+        self.assertEqual(ask_props["timeout"]["maximum"], 1500)
+        self.assertEqual(ask_props["overall_deadline"]["maximum"], 1740)
 
 
 if __name__ == "__main__":

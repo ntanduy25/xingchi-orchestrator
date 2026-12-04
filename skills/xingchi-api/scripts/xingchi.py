@@ -9,6 +9,7 @@ API and client allowlist without modifying the user's primary ~/.codex setup.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -34,9 +36,18 @@ DEFAULT_MAX_RETRIES = 3
 DEFAULT_BASE_DELAY = 1.5
 DEFAULT_MAX_DELAY = 20.0
 DEFAULT_ATTEMPT_TIMEOUT = 120
-DEFAULT_DEEP_ATTEMPT_TIMEOUT = 300
-DEFAULT_OVERALL_DEADLINE = 540
+DEFAULT_DEEP_ATTEMPT_TIMEOUT = 900
+DEFAULT_OVERALL_DEADLINE = 1680
 DEFAULT_MAX_OUTPUT_CHARS = 12000
+DEFAULT_MAX_CONCURRENCY = 4
+MAX_ALLOWED_CONCURRENCY = 8
+MAX_BATCH_TASKS = 12
+DEFAULT_BATCH_STAGGER = 0.2
+DEFAULT_VERIFY_CMD_TIMEOUT = 120
+DEFAULT_TIMEOUT_FALLBACK_CHAIN: Dict[str, str] = {
+    "ultra": "max",
+    "max": "xhigh",
+}
 VALID_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 DEEP_REASONING_EFFORTS = {"max", "ultra"}
 VALID_RESPONSE_MODES = ("text", "plan", "execute", "review")
@@ -46,8 +57,19 @@ ROLE_EFFORT_ENV_VARS = {
     "review": "XINGCHI_REVIEW_EFFORT",
 }
 
+_CODEX_HOME_LOCK = threading.Lock()
 _SESSION_ID_RE = re.compile(r"^\s*session id:\s*([0-9a-fA-F-]{8,})\s*$", re.MULTILINE | re.IGNORECASE)
 _VALID_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{3,127}$")
+_DANGEROUS_CMD_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("rm_rf", re.compile(r"(?i)\brm\s+-[a-z]*[rf][a-z]*\b")),
+    ("powershell_recurse_delete", re.compile(r"(?i)\bremove-item\b[^\n]*-recurse\b")),
+    ("git_reset_hard", re.compile(r"(?i)\bgit\s+reset\s+--hard\b")),
+    ("git_push", re.compile(r"(?i)\bgit\s+push\b")),
+    ("git_clean_fd", re.compile(r"(?i)\bgit\s+clean\s+-[a-z]*[fd][a-z]*\b")),
+    ("win_force_delete", re.compile(r"(?i)\b(?:del\s+/f|rd\s+/s|rmdir\s+/s|format\s+[a-z]:)\b")),
+    ("system_admin_cmd", re.compile(r"(?i)\b(?:shutdown|reg\s+delete)\b")),
+    ("pipe_to_shell", re.compile(r"(?i)\b(?:curl|wget|irm|iwr)\b[^\n|]*\|\s*(?:sh|bash|pwsh|powershell|iex)\b")),
+)
 
 TRANSIENT_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 
@@ -179,8 +201,35 @@ def resolve_attempt_timeout(timeout: Optional[int], reasoning_effort: Optional[s
     if timeout is not None:
         return max(1, int(timeout))
     if reasoning_effort in DEEP_REASONING_EFFORTS:
-        return DEFAULT_DEEP_ATTEMPT_TIMEOUT
-    return DEFAULT_ATTEMPT_TIMEOUT
+        return _get_int_env("XINGCHI_DEEP_ATTEMPT_TIMEOUT", DEFAULT_DEEP_ATTEMPT_TIMEOUT, minimum=10)
+    return _get_int_env("XINGCHI_ATTEMPT_TIMEOUT", DEFAULT_ATTEMPT_TIMEOUT, minimum=10)
+
+
+def resolve_timeout_fallback_effort(current_effort: Optional[str]) -> Optional[str]:
+    """Return next lower effort after a genuine timeout, respecting XINGCHI_TIMEOUT_FALLBACK_EFFORT."""
+    if not current_effort:
+        return None
+    raw = os.environ.get("XINGCHI_TIMEOUT_FALLBACK_EFFORT", "auto").strip().lower()
+    if raw in ("none", "off", "false", "0"):
+        return None
+    if not raw or raw == "auto":
+        return DEFAULT_TIMEOUT_FALLBACK_CHAIN.get(current_effort)
+    target = normalize_reasoning_effort(raw)
+    if target == current_effort:
+        return None
+    return target
+
+
+def _replace_effort_arg(args: List[str], new_effort: str) -> List[str]:
+    """Return a copy of Codex CLI args with model_reasoning_effort updated to new_effort."""
+    updated = list(args)
+    for idx in range(len(updated) - 1):
+        if updated[idx] == "-c" and updated[idx + 1].startswith("model_reasoning_effort="):
+            updated[idx + 1] = f'model_reasoning_effort="{new_effort}"'
+            return updated
+    insert_at = len(updated) - 1 if updated and updated[-1] == "-" else len(updated)
+    updated[insert_at:insert_at] = ["-c", f'model_reasoning_effort="{new_effort}"']
+    return updated
 
 
 def resolve_overall_deadline(overall_deadline: Optional[int]) -> Optional[int]:
@@ -195,6 +244,27 @@ def resolve_max_output_chars(max_output_chars: Optional[int]) -> int:
     if max_output_chars is not None:
         return max(0, int(max_output_chars))
     return _get_int_env("XINGCHI_MAX_OUTPUT_CHARS", DEFAULT_MAX_OUTPUT_CHARS, minimum=0)
+
+
+def resolve_max_concurrency(max_concurrency: Optional[int]) -> int:
+    """Resolve parallel worker limit (1..MAX_ALLOWED_CONCURRENCY)."""
+    if max_concurrency is not None:
+        if isinstance(max_concurrency, bool):
+            raise XingChiError(
+                f"Invalid max_concurrency '{max_concurrency}'. Expected 1..{MAX_ALLOWED_CONCURRENCY}.",
+                error_type="config_error",
+                retryable=False,
+            )
+        val = int(max_concurrency)
+        if val < 1 or val > MAX_ALLOWED_CONCURRENCY:
+            raise XingChiError(
+                f"Invalid max_concurrency '{max_concurrency}'. Expected 1..{MAX_ALLOWED_CONCURRENCY}.",
+                error_type="config_error",
+                retryable=False,
+            )
+        return val
+    env_val = _get_int_env("XINGCHI_MAX_CONCURRENCY", DEFAULT_MAX_CONCURRENCY, minimum=1)
+    return min(MAX_ALLOWED_CONCURRENCY, max(1, env_val))
 
 
 _RESPONSE_SCHEMAS: Dict[str, Dict[str, Any]] = {
@@ -396,30 +466,31 @@ def get_codex_home() -> Path:
 
 def ensure_codex_home() -> Path:
     """Ensure the isolated CODEX_HOME exists with a secret-free HTTPS config.toml."""
-    codex_home = get_codex_home()
-    codex_home.mkdir(parents=True, exist_ok=True)
-    (codex_home / "scratch_cwd").mkdir(parents=True, exist_ok=True)
+    with _CODEX_HOME_LOCK:
+        codex_home = get_codex_home()
+        codex_home.mkdir(parents=True, exist_ok=True)
+        (codex_home / "scratch_cwd").mkdir(parents=True, exist_ok=True)
 
-    base_url = get_base_url()
-    default_model = get_default_model()
-    config_text = (
-        f'model_provider = "OpenAI"\n'
-        f'model = "{default_model}"\n'
-        f'review_model = "{default_model}"\n'
-        f'web_search = "live"\n\n'
-        f'[model_providers.OpenAI]\n'
-        f'name = "OpenAI"\n'
-        f'base_url = "{base_url}"\n'
-        f'model_catalog_url = "{base_url}/models"\n'
-        f'wire_api = "responses"\n'
-        f'requires_openai_auth = false\n'
-        f'env_key = "XINGCHI_API_KEY"\n'
-        f'http_headers = {{ "x-openai-actor-authorization" = "{ACTOR_HEADER_VALUE}" }}\n'
-    )
-    cfg_path = codex_home / "config.toml"
-    if not cfg_path.exists() or cfg_path.read_text(encoding="utf-8") != config_text:
-        cfg_path.write_text(config_text, encoding="utf-8")
-    return codex_home
+        base_url = get_base_url()
+        default_model = get_default_model()
+        config_text = (
+            f'model_provider = "OpenAI"\n'
+            f'model = "{default_model}"\n'
+            f'review_model = "{default_model}"\n'
+            f'web_search = "live"\n\n'
+            f'[model_providers.OpenAI]\n'
+            f'name = "OpenAI"\n'
+            f'base_url = "{base_url}"\n'
+            f'model_catalog_url = "{base_url}/models"\n'
+            f'wire_api = "responses"\n'
+            f'requires_openai_auth = false\n'
+            f'env_key = "XINGCHI_API_KEY"\n'
+            f'http_headers = {{ "x-openai-actor-authorization" = "{ACTOR_HEADER_VALUE}" }}\n'
+        )
+        cfg_path = codex_home / "config.toml"
+        if not cfg_path.exists() or cfg_path.read_text(encoding="utf-8") != config_text:
+            cfg_path.write_text(config_text, encoding="utf-8")
+        return codex_home
 
 
 def compute_backoff_delay(
@@ -750,8 +821,36 @@ def validate_writable_workdir(target_dir: Path, sandbox: str) -> None:
 
 def _normalize_rel_path(path_str: str) -> str:
     """Normalize a relative repo path for cross-platform comparison."""
-    cleaned = path_str.replace("\\", "/").lstrip("./")
+    cleaned = path_str.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.rstrip("/")
     return cleaned.lower() if sys.platform == "win32" else cleaned
+
+
+def _normalize_allowed_entries(allowed_files: List[str], workdir: Path) -> List[str]:
+    """Normalize relative or repo-absolute allowed file/dir paths."""
+    resolved_root = workdir.resolve()
+    normalized: List[str] = []
+    for raw_allowed in allowed_files:
+        p = Path(raw_allowed)
+        if p.is_absolute():
+            try:
+                rel = p.resolve().relative_to(resolved_root)
+                entry = _normalize_rel_path(str(rel))
+            except ValueError:
+                entry = _normalize_rel_path(raw_allowed)
+        else:
+            entry = _normalize_rel_path(raw_allowed)
+        if entry:
+            normalized.append(entry)
+    return normalized
+
+
+def _path_matches_any(rel_path: str, normalized_prefixes: List[str]) -> bool:
+    """Return True if rel_path matches any allowed file or directory prefix."""
+    norm = _normalize_rel_path(rel_path)
+    return any(norm == p or norm.startswith(p + "/") for p in normalized_prefixes)
 
 
 def _fingerprint_file(path: Path) -> str:
@@ -814,13 +913,31 @@ def capture_workspace_snapshot(workdir: Path) -> Optional[Dict[str, str]]:
 
 
 def diff_workspace_snapshots(
-    before: Optional[Dict[str, str]], after: Optional[Dict[str, str]]
+    before: Optional[Dict[str, str]],
+    after: Optional[Dict[str, str]],
+    *,
+    watch_files: Optional[List[str]] = None,
+    workdir: Optional[Path] = None,
 ) -> List[str]:
-    """Return sorted relative file paths that changed between two Git snapshots."""
+    """Return sorted relative file paths that changed between two Git snapshots.
+
+    When `watch_files` is provided, only changes matching those paths/prefixes
+    are reported (preventing false dirty-workspace aborts across parallel workers).
+    """
     if before is None or after is None:
         return []
     keys = set(before.keys()) | set(after.keys())
-    return sorted(k for k in keys if before.get(k) != after.get(k))
+    changed = sorted(k for k in keys if before.get(k) != after.get(k))
+    if not watch_files:
+        return changed
+    prefixes = (
+        _normalize_allowed_entries(watch_files, workdir)
+        if workdir is not None
+        else [_normalize_rel_path(x) for x in watch_files if _normalize_rel_path(x)]
+    )
+    if not prefixes:
+        return changed
+    return [k for k in changed if _path_matches_any(k, prefixes)]
 
 
 def _run_git_text(git_bin: str, workdir: Path, args: List[str], *, max_lines: int = 40) -> str:
@@ -868,19 +985,9 @@ def collect_git_change_summary(
     )
     out_of_scope: List[str] = []
     if allowed_files:
-        normalized_allowed = set()
-        for raw_allowed in allowed_files:
-            p = Path(raw_allowed)
-            if p.is_absolute():
-                try:
-                    rel = p.resolve().relative_to(workdir.resolve())
-                    normalized_allowed.add(_normalize_rel_path(str(rel)))
-                except ValueError:
-                    normalized_allowed.add(_normalize_rel_path(raw_allowed))
-            else:
-                normalized_allowed.add(_normalize_rel_path(raw_allowed))
+        normalized_allowed = _normalize_allowed_entries(allowed_files, workdir)
         out_of_scope = [
-            f for f in changed_files if _normalize_rel_path(f) not in normalized_allowed
+            f for f in changed_files if not _path_matches_any(f, normalized_allowed)
         ]
 
     git_bin = shutil.which("git")
@@ -1010,6 +1117,7 @@ def _run_codex_once(
             "returncode": 0,
             "error_type": None,
             "retryable": False,
+            "timed_out": False,
             "reason": None,
             "output": output,
             "stderr": stderr,
@@ -1029,6 +1137,7 @@ def _run_codex_once(
         "returncode": returncode if returncode is not None else 124,
         "error_type": error_type,
         "retryable": error_type == "transient_network_error",
+        "timed_out": timed_out,
         "reason": reason,
         "output": output,
         "stderr": stderr,
@@ -1044,7 +1153,9 @@ def _run_codex_command(
     workdir: Path,
     out_file: Path,
     timeout: int,
+    current_effort: Optional[str] = None,
     writable: bool = False,
+    watch_files: Optional[List[str]] = None,
     overall_deadline: Optional[int] = None,
     max_retries: Optional[int] = None,
     base_delay: Optional[float] = None,
@@ -1054,7 +1165,7 @@ def _run_codex_command(
     snapshot_fn: Optional[Callable[[Path], Optional[Dict[str, str]]]] = None,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> Dict[str, Any]:
-    """Execute a codex subcommand with transient retry, dirty-workspace guard, and deadline."""
+    """Execute a codex subcommand with transient retry, timeout fallback, dirty guard, and deadline."""
     api_key = get_api_key(required=True) or ""
     codex_home = ensure_codex_home()
     codex_exe = find_codex_exe()
@@ -1066,6 +1177,9 @@ def _run_codex_command(
     do_snapshot = snapshot_fn or capture_workspace_snapshot
     deadline_at = (clock_fn() + overall_deadline) if overall_deadline is not None else None
 
+    active_args = list(args)
+    active_effort = current_effort
+    effort_fallbacks: List[str] = []
     attempt_history: List[Dict[str, Any]] = []
     last_res: Dict[str, Any] = {}
 
@@ -1085,6 +1199,8 @@ def _run_codex_command(
                     "partial_changed_files": [],
                     "attempts": len(attempt_history),
                     "attempt_history": attempt_history,
+                    "final_reasoning_effort": active_effort,
+                    "effort_fallbacks": effort_fallbacks,
                     "reason": (
                         f"Overall deadline ({overall_deadline}s) reached before attempt {attempt_idx + 1}."
                     ),
@@ -1097,7 +1213,7 @@ def _run_codex_command(
 
         attempt_before_snap = do_snapshot(workdir) if writable else None
         res = run_once(
-            args,
+            active_args,
             prompt=prompt,
             workdir=workdir,
             out_file=out_file,
@@ -1114,6 +1230,7 @@ def _run_codex_command(
             "error_type": res.get("error_type"),
             "reason": res.get("reason"),
             "elapsed_s": res.get("elapsed_s"),
+            "reasoning_effort": active_effort,
         }
         attempt_history.append(attempt_entry)
 
@@ -1129,6 +1246,8 @@ def _run_codex_command(
                 "partial_changed_files": [],
                 "attempts": attempt_idx + 1,
                 "attempt_history": attempt_history,
+                "final_reasoning_effort": active_effort,
+                "effort_fallbacks": effort_fallbacks,
                 "output": res.get("output", ""),
                 "stderr": res.get("stderr", ""),
                 "session_id": res.get("session_id"),
@@ -1138,7 +1257,9 @@ def _run_codex_command(
         is_retryable = bool(res.get("retryable")) and res.get("error_type") == "transient_network_error"
         if is_retryable and writable and attempt_before_snap is not None:
             attempt_after_snap = do_snapshot(workdir)
-            dirty_delta = diff_workspace_snapshots(attempt_before_snap, attempt_after_snap)
+            dirty_delta = diff_workspace_snapshots(
+                attempt_before_snap, attempt_after_snap, watch_files=watch_files, workdir=workdir
+            )
             if dirty_delta:
                 return {
                     "ok": False,
@@ -1151,6 +1272,8 @@ def _run_codex_command(
                     "partial_changed_files": dirty_delta,
                     "attempts": attempt_idx + 1,
                     "attempt_history": attempt_history,
+                    "final_reasoning_effort": active_effort,
+                    "effort_fallbacks": effort_fallbacks,
                     "reason": (
                         f"{res.get('reason') or 'Transient failure'} Stopped automatic retry because "
                         f"writable run already modified: {', '.join(dirty_delta[:10])}"
@@ -1173,6 +1296,8 @@ def _run_codex_command(
                 "partial_changed_files": [],
                 "attempts": attempt_idx + 1,
                 "attempt_history": attempt_history,
+                "final_reasoning_effort": active_effort,
+                "effort_fallbacks": effort_fallbacks,
                 "reason": res.get("reason"),
                 "output": res.get("output", ""),
                 "stderr": res.get("stderr", ""),
@@ -1180,28 +1305,59 @@ def _run_codex_command(
                 "workdir": str(workdir),
             }
 
+        was_timeout = bool(res.get("timed_out")) or res.get("returncode") == 124
+        next_effort = resolve_timeout_fallback_effort(active_effort) if was_timeout else None
         delay = compute_backoff_delay(attempt_idx, base_delay=delay_base)
-        if deadline_at is not None and (clock_fn() + delay + 5) >= deadline_at:
-            return {
-                "ok": False,
-                "returncode": res.get("returncode", 124),
-                "error_type": "transient_network_error",
-                "retryable": False,
-                "retries_exhausted": True,
-                "deadline_exceeded": True,
-                "partial_writes_detected": False,
-                "partial_changed_files": [],
-                "attempts": attempt_idx + 1,
-                "attempt_history": attempt_history,
-                "reason": (
-                    f"{res.get('reason') or 'Transient failure'} Overall deadline "
-                    f"({overall_deadline}s) would be exceeded by retry backoff."
-                ),
-                "output": res.get("output", ""),
-                "stderr": res.get("stderr", ""),
-                "session_id": res.get("session_id"),
-                "workdir": str(workdir),
-            }
+        if deadline_at is not None:
+            remaining_after_backoff = deadline_at - (clock_fn() + delay)
+            if remaining_after_backoff <= 5:
+                return {
+                    "ok": False,
+                    "returncode": res.get("returncode", 124),
+                    "error_type": "transient_network_error",
+                    "retryable": False,
+                    "retries_exhausted": True,
+                    "deadline_exceeded": True,
+                    "partial_writes_detected": False,
+                    "partial_changed_files": [],
+                    "attempts": attempt_idx + 1,
+                    "attempt_history": attempt_history,
+                    "final_reasoning_effort": active_effort,
+                    "effort_fallbacks": effort_fallbacks,
+                    "reason": (
+                        f"{res.get('reason') or 'Transient failure'} Overall deadline "
+                        f"({overall_deadline}s) would be exceeded by retry backoff."
+                    ),
+                    "output": res.get("output", ""),
+                    "stderr": res.get("stderr", ""),
+                    "session_id": res.get("session_id"),
+                    "workdir": str(workdir),
+                }
+            # Avoid futile retry of a timed-out effort in an even shorter remaining window.
+            if was_timeout and next_effort is None and remaining_after_backoff < attempt_timeout:
+                return {
+                    "ok": False,
+                    "returncode": res.get("returncode", 124),
+                    "error_type": "transient_network_error",
+                    "retryable": False,
+                    "retries_exhausted": True,
+                    "deadline_exceeded": True,
+                    "partial_writes_detected": False,
+                    "partial_changed_files": [],
+                    "attempts": attempt_idx + 1,
+                    "attempt_history": attempt_history,
+                    "final_reasoning_effort": active_effort,
+                    "effort_fallbacks": effort_fallbacks,
+                    "reason": (
+                        f"Timed out after {attempt_timeout}s at effort='{active_effort or 'default'}'; "
+                        f"remaining deadline ({int(remaining_after_backoff)}s) is shorter than the "
+                        "timed-out attempt window, skipping futile retry."
+                    ),
+                    "output": res.get("output", ""),
+                    "stderr": res.get("stderr", ""),
+                    "session_id": res.get("session_id"),
+                    "workdir": str(workdir),
+                }
 
         sys.stderr.write(
             f"[xingchi] Attempt {attempt_idx + 1}/{retries + 1} failed with "
@@ -1228,12 +1384,24 @@ def _run_codex_command(
                     "partial_changed_files": [],
                     "attempts": attempt_idx + 1,
                     "attempt_history": attempt_history,
+                    "final_reasoning_effort": active_effort,
+                    "effort_fallbacks": effort_fallbacks,
                     "reason": ping_msg,
                     "output": res.get("output", ""),
                     "stderr": res.get("stderr", ""),
                     "session_id": res.get("session_id"),
                     "workdir": str(workdir),
                 }
+        elif was_timeout and next_effort:
+            prev_effort = active_effort
+            active_effort = next_effort
+            active_args = _replace_effort_arg(active_args, next_effort)
+            attempt_entry["fallback_effort"] = next_effort
+            effort_fallbacks.append(f"{prev_effort}->{next_effort}")
+            sys.stderr.write(
+                f"[xingchi] Gateway healthy after timeout; stepping reasoning effort "
+                f"'{prev_effort}' -> '{next_effort}' for attempt {attempt_idx + 2}.\n"
+            )
 
     return {
         "ok": False,
@@ -1246,6 +1414,8 @@ def _run_codex_command(
         "partial_changed_files": [],
         "attempts": len(attempt_history),
         "attempt_history": attempt_history,
+        "final_reasoning_effort": active_effort,
+        "effort_fallbacks": effort_fallbacks,
         "reason": last_res.get("reason"),
         "output": last_res.get("output", ""),
         "stderr": last_res.get("stderr", ""),
@@ -1304,6 +1474,7 @@ def run_codex_ask(
     persist_session: bool = False,
     resume_session_id: Optional[str] = None,
     allowed_files: Optional[List[str]] = None,
+    watch_files: Optional[List[str]] = None,
     images: Optional[List[str]] = None,
     web_search: bool = True,
     timeout: Optional[int] = None,
@@ -1409,7 +1580,9 @@ def run_codex_ask(
             workdir=target_dir,
             out_file=out_file,
             timeout=effective_timeout,
+            current_effort=effective_effort,
             writable=writable,
+            watch_files=watch_files,
             overall_deadline=effective_deadline,
             max_retries=max_retries,
             base_delay=base_delay,
@@ -1420,7 +1593,7 @@ def run_codex_ask(
             clock_fn=clock_fn,
         )
         res["model"] = chosen_model
-        res["reasoning_effort"] = effective_effort
+        res["reasoning_effort"] = res.get("final_reasoning_effort") or effective_effort
         if writable and (runner_fn is None or snapshot_fn is not None):
             res["workspace_changes"] = collect_git_change_summary(
                 target_dir, before_snapshot=initial_snapshot, allowed_files=allowed_files
@@ -1501,6 +1674,7 @@ def run_codex_review(
             workdir=target_dir,
             out_file=out_file,
             timeout=effective_timeout,
+            current_effort=effective_effort,
             writable=False,
             overall_deadline=effective_deadline,
             max_retries=max_retries,
@@ -1511,9 +1685,440 @@ def run_codex_review(
             clock_fn=clock_fn,
         )
         res["model"] = chosen_model
-        res["reasoning_effort"] = effective_effort
+        res["reasoning_effort"] = res.get("final_reasoning_effort") or effective_effort
         _apply_output_cap(res, codex_home=codex_home, max_chars=effective_max_chars, mode=mode)
         return res
+
+
+def validate_verify_command(command: str) -> str:
+    """Validate a post-batch verification command against destructive shell patterns."""
+    if not isinstance(command, str) or not command.strip():
+        raise XingChiError(
+            "Each verify_commands entry must be a non-empty string.",
+            error_type="config_error",
+            retryable=False,
+        )
+    cleaned = command.strip()
+    for name, pattern in _DANGEROUS_CMD_PATTERNS:
+        if pattern.search(cleaned):
+            raise XingChiError(
+                f"Verification command blocked by Security Gate (matched '{name}'): {cleaned}",
+                error_type="security_error",
+                retryable=False,
+            )
+    return cleaned
+
+
+def _run_verify_cmd_once(command: str, workdir: Path, timeout: int) -> Dict[str, Any]:
+    """Execute one local verification command in workdir and capture a compact tail."""
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            command,
+            shell=True,
+            cwd=str(workdir),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
+        )
+        combined = "\n".join(p for p in ((proc.stdout or "").strip(), (proc.stderr or "").strip()) if p)
+        tail = combined[-1500:] if len(combined) > 1500 else combined
+        return {
+            "command": command,
+            "returncode": proc.returncode,
+            "passed": proc.returncode == 0,
+            "elapsed_s": round(time.monotonic() - started, 2),
+            "output_tail": tail,
+        }
+    except subprocess.TimeoutExpired as exc:
+        out_s = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
+        err_s = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", errors="replace")
+        combined = "\n".join(p for p in (out_s.strip(), err_s.strip()) if p)
+        tail = (combined[-1200:] + "\n[verification timed out]").strip()
+        return {
+            "command": command,
+            "returncode": 124,
+            "passed": False,
+            "elapsed_s": round(time.monotonic() - started, 2),
+            "output_tail": tail,
+        }
+
+
+def run_verify_commands(
+    commands: List[str],
+    *,
+    workdir: Path,
+    deadline_at: Optional[float] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    cmd_runner_fn: Optional[Callable[[str, Path, int], Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Run validated post-batch verification commands sequentially and return compact results."""
+    validated = [validate_verify_command(cmd) for cmd in commands]
+    runner = cmd_runner_fn or _run_verify_cmd_once
+    results: List[Dict[str, Any]] = []
+    for cmd in validated:
+        cmd_timeout = DEFAULT_VERIFY_CMD_TIMEOUT
+        if deadline_at is not None:
+            remaining = deadline_at - clock_fn()
+            if remaining < 5:
+                results.append(
+                    {
+                        "command": cmd,
+                        "returncode": 124,
+                        "passed": False,
+                        "elapsed_s": 0.0,
+                        "output_tail": "Skipped because overall_deadline was reached before verification.",
+                    }
+                )
+                continue
+            cmd_timeout = min(DEFAULT_VERIFY_CMD_TIMEOUT, max(5, int(remaining)))
+        results.append(runner(cmd, workdir, cmd_timeout))
+    return results
+
+
+def _paths_overlap(p1: str, p2: str) -> bool:
+    """Return True if two normalized relative paths are identical or parent/child."""
+    return p1 == p2 or p1.startswith(p2 + "/") or p2.startswith(p1 + "/")
+
+
+def validate_batch_tasks(
+    tasks: List[Dict[str, Any]],
+    *,
+    default_workdir: Path,
+    default_sandbox: str,
+    api_key: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Validate batch task configs, security gates, and disjoint writable file ownership."""
+    if not isinstance(tasks, list) or not tasks:
+        raise XingChiError(
+            "tasks must be a non-empty list of task objects.",
+            error_type="config_error",
+            retryable=False,
+        )
+    if len(tasks) > MAX_BATCH_TASKS:
+        raise XingChiError(
+            f"Too many batch tasks ({len(tasks)}). Maximum supported is {MAX_BATCH_TASKS}.",
+            error_type="config_error",
+            retryable=False,
+        )
+
+    seen_ids: set[str] = set()
+    normalized_tasks: List[Dict[str, Any]] = []
+    writable_by_workdir: Dict[Path, List[Tuple[str, List[str]]]] = {}
+
+    for idx, raw in enumerate(tasks, start=1):
+        if not isinstance(raw, dict):
+            raise XingChiError(
+                f"Batch task #{idx} must be an object.",
+                error_type="config_error",
+                retryable=False,
+            )
+        task_id = str(raw.get("id") or f"task-{idx}").strip() or f"task-{idx}"
+        if task_id in seen_ids:
+            raise XingChiError(
+                f"Duplicate batch task id '{task_id}'.",
+                error_type="config_error",
+                retryable=False,
+            )
+        seen_ids.add(task_id)
+
+        prompt = str(raw.get("prompt") or "").strip()
+        if not prompt:
+            raise XingChiError(
+                f"Batch task '{task_id}' is missing a non-empty prompt.",
+                error_type="config_error",
+                retryable=False,
+            )
+        enforce_prompt_security(prompt, api_key=api_key)
+
+        sandbox = str(raw.get("sandbox") or default_sandbox)
+        if sandbox not in {"read-only", "workspace-write", "full-access"}:
+            raise XingChiError(
+                f"Batch task '{task_id}' has invalid sandbox '{sandbox}'.",
+                error_type="config_error",
+                retryable=False,
+            )
+
+        raw_wd = raw.get("workdir")
+        target_dir = Path(str(raw_wd)).expanduser().resolve() if raw_wd else default_workdir
+        if not target_dir.is_dir():
+            raise XingChiError(
+                f"Working directory for task '{task_id}' does not exist: {target_dir}",
+                error_type="config_error",
+                retryable=False,
+            )
+        validate_writable_workdir(target_dir, sandbox)
+
+        raw_allowed = raw.get("allowed_files")
+        allowed_files: Optional[List[str]] = None
+        if raw_allowed is not None:
+            if not isinstance(raw_allowed, list) or not all(
+                isinstance(x, str) and x.strip() for x in raw_allowed
+            ):
+                raise XingChiError(
+                    f"Batch task '{task_id}' allowed_files must be a list of non-empty strings.",
+                    error_type="config_error",
+                    retryable=False,
+                )
+            allowed_files = [x.strip() for x in raw_allowed]
+
+        if sandbox in ("workspace-write", "full-access"):
+            writable_by_workdir.setdefault(target_dir, []).append((task_id, allowed_files or []))
+
+        normalized_tasks.append(
+            {
+                **raw,
+                "id": task_id,
+                "prompt": prompt,
+                "sandbox": sandbox,
+                "workdir": str(target_dir),
+                "allowed_files": allowed_files,
+            }
+        )
+
+    # Enforce strict disjoint file ownership when multiple writable workers share a workdir.
+    for wd, entries in writable_by_workdir.items():
+        if len(entries) <= 1:
+            continue
+        owned: List[Tuple[str, List[str]]] = []
+        for task_id, raw_files in entries:
+            if not raw_files:
+                raise XingChiError(
+                    f"Parallel writable task '{task_id}' in {wd} must declare non-empty allowed_files "
+                    "to prevent concurrent file conflicts.",
+                    error_type="config_error",
+                    retryable=False,
+                )
+            norm_files = _normalize_allowed_entries(raw_files, wd)
+            for other_id, other_files in owned:
+                for p1 in norm_files:
+                    for p2 in other_files:
+                        if _paths_overlap(p1, p2):
+                            raise XingChiError(
+                                f"Parallel writable tasks '{other_id}' and '{task_id}' have overlapping "
+                                f"allowed_files: '{p2}' vs '{p1}'. Split into disjoint file sets or run sequentially.",
+                                error_type="config_error",
+                                retryable=False,
+                            )
+            owned.append((task_id, norm_files))
+
+    return normalized_tasks
+
+
+def run_codex_batch(
+    tasks: List[Dict[str, Any]],
+    *,
+    model: Optional[str] = None,
+    workdir: Optional[str] = None,
+    sandbox: str = "read-only",
+    reasoning_effort: Optional[str] = None,
+    response_mode: str = "text",
+    max_concurrency: Optional[int] = None,
+    overall_deadline: Optional[int] = None,
+    max_output_chars: Optional[int] = None,
+    max_retries: Optional[int] = None,
+    verify_commands: Optional[List[str]] = None,
+    stagger_delay: float = DEFAULT_BATCH_STAGGER,
+    base_delay: Optional[float] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    ping_fn: Optional[Callable[[int], Tuple[bool, Optional[str], str]]] = None,
+    runner_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    snapshot_fn: Optional[Callable[[Path], Optional[Dict[str, str]]]] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    cmd_runner_fn: Optional[Callable[[str, Path, int], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Run multiple independent XingChi tasks concurrently with safety & verification gates."""
+    started = clock_fn()
+    effective_concurrency = resolve_max_concurrency(max_concurrency)
+    effective_deadline = resolve_overall_deadline(overall_deadline)
+    effective_max_chars = resolve_max_output_chars(max_output_chars)
+    default_mode = normalize_response_mode(response_mode, allowed=VALID_RESPONSE_MODES)
+
+    validated_verify_cmds: List[str] = []
+    if verify_commands:
+        if not isinstance(verify_commands, list):
+            raise XingChiError(
+                "verify_commands must be a list of command strings.",
+                error_type="config_error",
+                retryable=False,
+            )
+        validated_verify_cmds = [validate_verify_command(c) for c in verify_commands]
+
+    codex_home = ensure_codex_home()
+    default_workdir = Path(workdir).expanduser().resolve() if workdir else (codex_home / "scratch_cwd")
+    if not default_workdir.is_dir():
+        raise XingChiError(
+            f"Working directory does not exist: {default_workdir}",
+            error_type="config_error",
+            retryable=False,
+        )
+
+    api_key = get_api_key(required=False)
+    validated_tasks = validate_batch_tasks(
+        tasks,
+        default_workdir=default_workdir,
+        default_sandbox=sandbox,
+        api_key=api_key,
+    )
+
+    # Track writable workdirs and capture pre-batch snapshots for global scope auditing.
+    writable_workdirs: Dict[Path, List[str]] = {}
+    writable_counts: Dict[Path, int] = {}
+    for task in validated_tasks:
+        if task["sandbox"] in ("workspace-write", "full-access"):
+            wd = Path(task["workdir"])
+            writable_counts[wd] = writable_counts.get(wd, 0) + 1
+            writable_workdirs.setdefault(wd, []).extend(task.get("allowed_files") or [])
+
+    do_snapshot = snapshot_fn or capture_workspace_snapshot
+    batch_before_snapshots: Dict[Path, Optional[Dict[str, str]]] = {
+        wd: do_snapshot(wd) for wd in writable_workdirs
+    }
+    deadline_at = (started + effective_deadline) if effective_deadline is not None else None
+    worker_count = min(effective_concurrency, len(validated_tasks))
+    per_task_char_cap = (
+        max(1500, effective_max_chars // max(1, len(validated_tasks)))
+        if effective_max_chars > 0
+        else 0
+    )
+
+    def _run_one(idx: int, task: Dict[str, Any]) -> Dict[str, Any]:
+        if stagger_delay > 0 and idx > 0:
+            sleep_fn(min(2.0, idx * stagger_delay))
+        remaining_deadline: Optional[int] = None
+        if deadline_at is not None:
+            remaining_deadline = max(10, int(deadline_at - clock_fn()))
+        wd_path = Path(task["workdir"])
+        is_multi_writer = writable_counts.get(wd_path, 0) > 1
+        task_allowed = task.get("allowed_files")
+        task_mode = task.get("response_mode") or default_mode
+        try:
+            res = run_codex_ask(
+                task["prompt"],
+                model=task.get("model") or model,
+                workdir=task["workdir"],
+                sandbox=task["sandbox"],
+                reasoning_effort=task.get("reasoning_effort") or reasoning_effort,
+                response_mode=task_mode,
+                persist_session=bool(task.get("persist_session", False)),
+                resume_session_id=task.get("resume_session_id"),
+                allowed_files=task_allowed,
+                watch_files=task_allowed if is_multi_writer else None,
+                images=task.get("images"),
+                web_search=bool(task.get("web_search", True)),
+                timeout=task.get("timeout"),
+                overall_deadline=remaining_deadline,
+                max_output_chars=per_task_char_cap,
+                max_retries=task.get("max_retries") if task.get("max_retries") is not None else max_retries,
+                base_delay=base_delay,
+                sleep_fn=sleep_fn,
+                ping_fn=ping_fn,
+                runner_fn=runner_fn,
+                snapshot_fn=snapshot_fn,
+                clock_fn=clock_fn,
+            )
+            history = res.get("attempt_history") or []
+            last_elapsed = history[-1].get("elapsed_s") if history else None
+            return {
+                "id": task["id"],
+                "ok": bool(res.get("ok")),
+                "error_type": res.get("error_type"),
+                "reason": res.get("reason"),
+                "model": res.get("model"),
+                "reasoning_effort": res.get("reasoning_effort"),
+                "response_mode": res.get("response_mode"),
+                "attempts": res.get("attempts", 1),
+                "elapsed_s": last_elapsed,
+                "output": res.get("output", ""),
+                "output_truncated": bool(res.get("output_truncated")),
+                "full_output_path": res.get("full_output_path"),
+                "session_id": res.get("session_id"),
+                "partial_writes_detected": bool(res.get("partial_writes_detected")),
+                "partial_changed_files": res.get("partial_changed_files") or [],
+                "deadline_exceeded": bool(res.get("deadline_exceeded")),
+            }
+        except XingChiError as exc:
+            return {
+                "id": task["id"],
+                "ok": False,
+                "error_type": exc.error_type,
+                "reason": str(exc),
+                "model": task.get("model") or model or get_default_model(),
+                "reasoning_effort": task.get("reasoning_effort") or reasoning_effort,
+                "response_mode": task_mode,
+                "attempts": exc.attempts,
+                "elapsed_s": 0.0,
+                "output": "",
+                "output_truncated": False,
+                "full_output_path": None,
+                "session_id": None,
+                "partial_writes_detected": False,
+                "partial_changed_files": [],
+                "deadline_exceeded": False,
+            }
+
+    ordered_results: List[Optional[Dict[str, Any]]] = [None] * len(validated_tasks)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+        future_map = {
+            pool.submit(_run_one, idx, task): idx for idx, task in enumerate(validated_tasks)
+        }
+        for future in concurrent.futures.as_completed(future_map):
+            idx = future_map[future]
+            ordered_results[idx] = future.result()
+
+    final_results: List[Dict[str, Any]] = [r for r in ordered_results if r is not None]
+    succeeded = sum(1 for r in final_results if r["ok"])
+    failed = len(final_results) - succeeded
+    all_tasks_ok = failed == 0
+
+    workspace_changes: Dict[str, Any] = {}
+    all_out_of_scope: List[str] = []
+    if writable_workdirs and (runner_fn is None or snapshot_fn is not None):
+        for wd, union_allowed in writable_workdirs.items():
+            summary = collect_git_change_summary(
+                wd,
+                before_snapshot=batch_before_snapshots.get(wd),
+                allowed_files=union_allowed if union_allowed else None,
+            )
+            workspace_changes[str(wd)] = summary
+            all_out_of_scope.extend(summary.get("out_of_scope_files") or [])
+
+    verification_results: List[Dict[str, Any]] = []
+    verification_skipped_reason: Optional[str] = None
+    all_checks_passed = True
+    if validated_verify_cmds:
+        if all_tasks_ok:
+            verification_results = run_verify_commands(
+                validated_verify_cmds,
+                workdir=default_workdir,
+                deadline_at=deadline_at,
+                clock_fn=clock_fn,
+                cmd_runner_fn=cmd_runner_fn,
+            )
+            all_checks_passed = all(c["passed"] for c in verification_results)
+        else:
+            all_checks_passed = False
+            verification_skipped_reason = (
+                f"Skipped post-batch verification because {failed} task(s) failed."
+            )
+
+    overall_ok = all_tasks_ok and all_checks_passed
+    return {
+        "ok": overall_ok,
+        "total_tasks": len(final_results),
+        "succeeded_tasks": succeeded,
+        "failed_tasks": failed,
+        "max_concurrency": worker_count,
+        "elapsed_s": round(clock_fn() - started, 2),
+        "all_checks_passed": all_checks_passed,
+        "verification_skipped_reason": verification_skipped_reason,
+        "verification_results": verification_results,
+        "out_of_scope_files": sorted(set(all_out_of_scope)),
+        "workspace_changes": workspace_changes,
+        "results": final_results,
+    }
 
 
 def run_doctor() -> Dict[str, Any]:
@@ -1553,9 +2158,12 @@ def run_doctor() -> Dict[str, Any]:
         "runs_dir": str(codex_home / "runs"),
         "default_max_retries": DEFAULT_MAX_RETRIES,
         "default_attempt_timeout": DEFAULT_ATTEMPT_TIMEOUT,
-        "default_deep_attempt_timeout": DEFAULT_DEEP_ATTEMPT_TIMEOUT,
+        "default_deep_attempt_timeout": resolve_attempt_timeout(None, "ultra"),
         "default_overall_deadline": resolve_overall_deadline(None),
         "default_max_output_chars": resolve_max_output_chars(None),
+        "default_max_concurrency": resolve_max_concurrency(None),
+        "max_allowed_concurrency": MAX_ALLOWED_CONCURRENCY,
+        "timeout_fallback_effort_mode": os.environ.get("XINGCHI_TIMEOUT_FALLBACK_EFFORT", "auto").strip() or "auto",
     }
     if sys.platform == "win32":
         info["windows_sandbox_note"] = (
@@ -1656,6 +2264,43 @@ def _cmd_review(args: argparse.Namespace) -> int:
             err_msg = res.get("reason") or res.get("stderr") or res.get("output") or "Unknown error"
             sys.stderr.write(f"[{res.get('error_type')}] {err_msg}\n")
     return 0 if res["ok"] else (res["returncode"] or 1)
+
+
+def _cmd_batch(args: argparse.Namespace) -> int:
+    raw_tasks = args.tasks_json
+    if args.tasks_file:
+        raw_tasks = Path(args.tasks_file).read_text(encoding="utf-8")
+    elif raw_tasks == "-":
+        raw_tasks = sys.stdin.read()
+    if not raw_tasks or not raw_tasks.strip():
+        raise XingChiError(
+            "Provide tasks JSON array via --tasks-file or --tasks-json.",
+            error_type="config_error",
+        )
+    try:
+        parsed_tasks = json.loads(raw_tasks)
+    except ValueError as exc:
+        raise XingChiError(
+            f"Invalid tasks JSON: {exc}",
+            error_type="config_error",
+        ) from exc
+
+    workdir = args.workdir or os.getcwd()
+    res = run_codex_batch(
+        parsed_tasks,
+        model=args.model,
+        workdir=workdir,
+        sandbox=args.sandbox,
+        reasoning_effort=args.effort,
+        response_mode=args.mode,
+        max_concurrency=args.max_concurrency,
+        overall_deadline=args.overall_deadline,
+        max_output_chars=args.max_output_chars,
+        max_retries=args.max_retries,
+        verify_commands=args.verify_cmd,
+    )
+    _print_json(res)
+    return 0 if res["ok"] else 1
 
 
 def _cmd_doctor(_args: argparse.Namespace) -> int:
@@ -1767,6 +2412,40 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_exec_args(p_rev)
     p_rev.add_argument("--json", action="store_true", help="Output structured JSON")
     p_rev.set_defaults(func=_cmd_review)
+
+    p_batch = sub.add_parser(
+        "batch", help="Run multiple independent XingChi tasks in parallel with verification"
+    )
+    p_batch.add_argument("--tasks-file", help="Path to JSON file containing an array of task objects")
+    p_batch.add_argument("--tasks-json", help="Inline JSON array of task objects (use '-' for stdin)")
+    p_batch.add_argument("--workdir", help="Default working directory (default: cwd)")
+    p_batch.add_argument("--model", default=None, help=f"Default model ID (default: {DEFAULT_MODEL})")
+    p_batch.add_argument(
+        "--sandbox",
+        default="read-only",
+        choices=["read-only", "workspace-write", "full-access"],
+        help="Default sandbox policy for tasks (default: read-only)",
+    )
+    p_batch.add_argument(
+        "--mode",
+        default="text",
+        choices=list(VALID_RESPONSE_MODES),
+        help="Default response_mode schema for tasks (default: text)",
+    )
+    p_batch.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=None,
+        help=f"Max parallel XingChi agents (1..{MAX_ALLOWED_CONCURRENCY}, default: {DEFAULT_MAX_CONCURRENCY})",
+    )
+    p_batch.add_argument(
+        "--verify-cmd",
+        action="append",
+        help="Post-batch integration verification command to run after all tasks succeed (repeatable)",
+    )
+    _add_common_exec_args(p_batch)
+    p_batch.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_batch.set_defaults(func=_cmd_batch)
 
     p_doc = sub.add_parser("doctor", help="Verify Codex CLI, CODEX_HOME, and XINGCHI_API_KEY")
     p_doc.set_defaults(func=_cmd_doctor)

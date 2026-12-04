@@ -14,7 +14,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import xingchi  # noqa: E402
 
-SERVER_INFO = {"name": "xingchi-gpt", "version": "1.3.0"}
+SERVER_INFO = {"name": "xingchi-gpt", "version": "1.4.0"}
 SUPPORTED_PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 
 _REASONING_EFFORT_PROP = {
@@ -28,7 +28,7 @@ _REASONING_EFFORT_PROP = {
 _TIMEOUT_PROP = {
     "type": "integer",
     "minimum": 10,
-    "maximum": 600,
+    "maximum": 1500,
     "description": (
         f"Per-attempt timeout in seconds (default: {xingchi.DEFAULT_ATTEMPT_TIMEOUT}, "
         f"or {xingchi.DEFAULT_DEEP_ATTEMPT_TIMEOUT} for max/ultra)."
@@ -37,10 +37,10 @@ _TIMEOUT_PROP = {
 _OVERALL_DEADLINE_PROP = {
     "type": "integer",
     "minimum": 30,
-    "maximum": 580,
+    "maximum": 1740,
     "description": (
         f"Cumulative deadline across retries in seconds (default: {xingchi.DEFAULT_OVERALL_DEADLINE}, "
-        "bounded below MCP 600s timeout)."
+        "bounded below MCP 1800s timeout)."
     ),
 }
 _MAX_OUTPUT_CHARS_PROP = {
@@ -177,6 +177,102 @@ TOOLS = [
                 "max_retries": _MAX_RETRIES_PROP,
             },
             "required": ["workdir"],
+        },
+    },
+    {
+        "name": "xingchi_batch",
+        "description": (
+            "Run multiple independent XingChi (gpt-6.1-sol) agents in parallel (up to 8 concurrent "
+            "workers) for multi-module exploration, disjoint writable implementation, or multi-angle "
+            "independent diff reviews. Enforces strict disjoint allowed_files for parallel writable "
+            "tasks, hard Security Gate checks, and optional post-batch verify_commands."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": xingchi.MAX_BATCH_TASKS,
+                    "description": "Ordered list of independent tasks to run concurrently.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "description": "Optional unique task identifier."},
+                            "prompt": {"type": "string", "description": "Task prompt or scoped instruction."},
+                            "model": {"type": "string", "description": "Optional per-task model override."},
+                            "workdir": {"type": "string", "description": "Optional per-task workdir override."},
+                            "sandbox": {
+                                "type": "string",
+                                "enum": ["read-only", "workspace-write", "full-access"],
+                                "description": "Optional per-task sandbox override.",
+                            },
+                            "reasoning_effort": _REASONING_EFFORT_PROP,
+                            "response_mode": {
+                                "type": "string",
+                                "enum": list(xingchi.VALID_RESPONSE_MODES),
+                                "description": "Optional per-task response_mode override.",
+                            },
+                            "allowed_files": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": (
+                                    "Required and strictly disjoint across parallel writable tasks in the same workdir."
+                                ),
+                            },
+                            "persist_session": {"type": "boolean", "default": False},
+                            "resume_session_id": {"type": "string"},
+                            "web_search": {"type": "boolean", "default": True},
+                            "timeout": _TIMEOUT_PROP,
+                        },
+                        "required": ["prompt"],
+                    },
+                },
+                "workdir": {
+                    "type": "string",
+                    "description": "Default workspace folder path for all tasks and post-batch verify_commands.",
+                },
+                "sandbox": {
+                    "type": "string",
+                    "enum": ["read-only", "workspace-write", "full-access"],
+                    "default": "read-only",
+                    "description": "Default sandbox mode for tasks (default: read-only).",
+                },
+                "model": {
+                    "type": "string",
+                    "default": "gpt-6.1-sol",
+                    "description": "Default model ID (defaults to gpt-6.1-sol).",
+                },
+                "reasoning_effort": _REASONING_EFFORT_PROP,
+                "response_mode": {
+                    "type": "string",
+                    "enum": list(xingchi.VALID_RESPONSE_MODES),
+                    "default": "text",
+                    "description": "Default output schema mode for tasks.",
+                },
+                "max_concurrency": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": xingchi.MAX_ALLOWED_CONCURRENCY,
+                    "default": xingchi.DEFAULT_MAX_CONCURRENCY,
+                    "description": (
+                        f"Max concurrent XingChi agents (1..{xingchi.MAX_ALLOWED_CONCURRENCY}, "
+                        f"default: {xingchi.DEFAULT_MAX_CONCURRENCY})."
+                    ),
+                },
+                "verify_commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional post-batch build/lint/test commands run automatically in workdir "
+                        "after all tasks succeed (destructive commands blocked by Security Gate)."
+                    ),
+                },
+                "overall_deadline": _OVERALL_DEADLINE_PROP,
+                "max_output_chars": _MAX_OUTPUT_CHARS_PROP,
+                "max_retries": _MAX_RETRIES_PROP,
+            },
+            "required": ["tasks"],
         },
     },
     {
@@ -318,6 +414,8 @@ def _build_compact_meta(
             meta["out_of_scope_files"] = ws["out_of_scope_files"]
         if ws.get("git_diff_stat"):
             meta["git_diff_stat"] = ws["git_diff_stat"]
+    if res.get("effort_fallbacks"):
+        meta["effort_fallbacks"] = res["effort_fallbacks"]
     if res.get("output_truncated"):
         meta["output_truncated"] = True
         if res.get("full_output_path"):
@@ -445,10 +543,10 @@ def _parse_exec_options(
             message=str(exc),
         )
 
-    timeout, err = _parse_int_bound(args, "timeout", 10, 600, model)
+    timeout, err = _parse_int_bound(args, "timeout", 10, 1500, model)
     if err is not None:
         return None, err
-    overall_deadline, err = _parse_int_bound(args, "overall_deadline", 30, 580, model)
+    overall_deadline, err = _parse_int_bound(args, "overall_deadline", 30, 1740, model)
     if err is not None:
         return None, err
     max_output_chars, err = _parse_int_bound(args, "max_output_chars", 0, 100000, model)
@@ -518,6 +616,112 @@ def _parse_ask_extra_args(
         "resume_session_id": resume_id,
         "allowed_files": allowed_files,
     }, None
+
+
+def _format_batch_result(
+    res: Dict[str, Any], *, max_output_chars: Optional[int] = None
+) -> Dict[str, Any]:
+    """Format a run_codex_batch result compactly and archive oversized batch payloads."""
+    compact_items = []
+    for item in res.get("results") or []:
+        entry: Dict[str, Any] = {
+            "id": item.get("id"),
+            "ok": bool(item.get("ok")),
+            "attempts": item.get("attempts", 1),
+        }
+        if item.get("elapsed_s") is not None:
+            entry["elapsed_s"] = item["elapsed_s"]
+        if item.get("session_id"):
+            entry["session_id"] = item["session_id"]
+        if item.get("ok"):
+            raw_out = item.get("output") or ""
+            mode = item.get("response_mode") or "text"
+            if mode != "text" and not item.get("output_truncated"):
+                try:
+                    entry["output"] = json.loads(raw_out)
+                except ValueError:
+                    entry["output"] = raw_out
+            else:
+                entry["output"] = raw_out
+            if item.get("output_truncated") and item.get("full_output_path"):
+                entry["full_output_path"] = item["full_output_path"]
+        else:
+            entry["error_type"] = item.get("error_type") or "execution_error"
+            entry["reason"] = item.get("reason") or "Task failed."
+            if item.get("partial_writes_detected"):
+                entry["partial_writes_detected"] = True
+                entry["partial_changed_files"] = item.get("partial_changed_files") or []
+            if item.get("deadline_exceeded"):
+                entry["deadline_exceeded"] = True
+        compact_items.append(entry)
+
+    payload: Dict[str, Any] = {
+        "ok": bool(res.get("ok")),
+        "total_tasks": res.get("total_tasks", len(compact_items)),
+        "succeeded_tasks": res.get("succeeded_tasks", 0),
+        "failed_tasks": res.get("failed_tasks", 0),
+        "max_concurrency": res.get("max_concurrency", 1),
+        "elapsed_s": res.get("elapsed_s", 0.0),
+        "all_checks_passed": bool(res.get("all_checks_passed", True)),
+        "results": compact_items,
+    }
+    if res.get("verification_results"):
+        payload["verification_results"] = res["verification_results"]
+    if res.get("verification_skipped_reason"):
+        payload["verification_skipped_reason"] = res["verification_skipped_reason"]
+    if res.get("out_of_scope_files"):
+        payload["out_of_scope_files"] = res["out_of_scope_files"]
+    if res.get("workspace_changes"):
+        ws_compact: Dict[str, Any] = {}
+        for wd, info in res["workspace_changes"].items():
+            ws_entry: Dict[str, Any] = {}
+            if info.get("changed_files"):
+                ws_entry["changed_files"] = info["changed_files"]
+            if info.get("out_of_scope_files"):
+                ws_entry["out_of_scope_files"] = info["out_of_scope_files"]
+            if info.get("git_diff_stat"):
+                ws_entry["git_diff_stat"] = info["git_diff_stat"]
+            if ws_entry:
+                ws_compact[wd] = ws_entry
+        if ws_compact:
+            payload["workspace_changes"] = ws_compact
+
+    serialized = json.dumps(payload, ensure_ascii=False)
+    cap = xingchi.resolve_max_output_chars(max_output_chars)
+    if cap > 0 and len(serialized) > cap:
+        codex_home = xingchi.ensure_codex_home()
+        _, truncated, archive_path = xingchi.truncate_and_archive_output(
+            serialized, codex_home=codex_home, max_chars=cap
+        )
+        if truncated and archive_path:
+            summary_payload = {
+                "ok": payload["ok"],
+                "total_tasks": payload["total_tasks"],
+                "succeeded_tasks": payload["succeeded_tasks"],
+                "failed_tasks": payload["failed_tasks"],
+                "max_concurrency": payload["max_concurrency"],
+                "elapsed_s": payload["elapsed_s"],
+                "all_checks_passed": payload["all_checks_passed"],
+                "out_of_scope_files": payload.get("out_of_scope_files", []),
+                "verification_results": payload.get("verification_results", []),
+                "output_truncated": True,
+                "full_output_path": archive_path,
+                "task_statuses": [
+                    {
+                        "id": x["id"],
+                        "ok": x["ok"],
+                        "error_type": x.get("error_type"),
+                        "reason": x.get("reason"),
+                    }
+                    for x in compact_items
+                ],
+            }
+            return _tool_result(
+                json.dumps(summary_payload, ensure_ascii=False),
+                is_error=not payload["ok"],
+            )
+
+    return _tool_result(serialized, is_error=not payload["ok"])
 
 
 def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -617,6 +821,69 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             response_mode=opts["response_mode"],
             include_session_id=False,
         )
+
+    if name == "xingchi_batch":
+        chosen_model = str(args.get("model") or xingchi.get_default_model())
+        raw_tasks = args.get("tasks")
+        if not isinstance(raw_tasks, list) or not raw_tasks:
+            return _format_failure_payload(
+                model=chosen_model,
+                error_type="config_error",
+                retryable=False,
+                attempts=1,
+                retries_exhausted=False,
+                message="tasks must be a non-empty array of task objects.",
+            )
+        sandbox = str(args.get("sandbox", "read-only"))
+        if sandbox not in {"read-only", "workspace-write", "full-access"}:
+            return _format_failure_payload(
+                model=chosen_model,
+                error_type="config_error",
+                retryable=False,
+                attempts=1,
+                retries_exhausted=False,
+                message=f"Invalid sandbox '{sandbox}'.",
+            )
+        opts, err_payload = _parse_exec_options(
+            args, chosen_model, allowed_modes=xingchi.VALID_RESPONSE_MODES
+        )
+        if err_payload is not None or opts is None:
+            return err_payload  # type: ignore[return-value]
+        max_concurrency, err_payload = _parse_int_bound(
+            args, "max_concurrency", 1, xingchi.MAX_ALLOWED_CONCURRENCY, chosen_model
+        )
+        if err_payload is not None:
+            return err_payload
+        raw_verify = args.get("verify_commands")
+        verify_commands: Optional[list] = None
+        if raw_verify is not None:
+            if not isinstance(raw_verify, list) or not all(
+                isinstance(c, str) and c.strip() for c in raw_verify
+            ):
+                return _format_failure_payload(
+                    model=chosen_model,
+                    error_type="config_error",
+                    retryable=False,
+                    attempts=1,
+                    retries_exhausted=False,
+                    message="verify_commands must be an array of non-empty command strings.",
+                )
+            verify_commands = [c.strip() for c in raw_verify]
+
+        res = xingchi.run_codex_batch(
+            raw_tasks,
+            model=args.get("model"),
+            workdir=args.get("workdir"),
+            sandbox=sandbox,
+            reasoning_effort=opts["effort"],
+            response_mode=opts["response_mode"],
+            max_concurrency=max_concurrency,
+            overall_deadline=opts["overall_deadline"],
+            max_output_chars=opts["max_output_chars"],
+            max_retries=opts["max_retries"],
+            verify_commands=verify_commands,
+        )
+        return _format_batch_result(res, max_output_chars=opts["max_output_chars"])
 
     return _format_failure_payload(
         model=xingchi.get_default_model(),

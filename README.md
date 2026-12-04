@@ -12,13 +12,15 @@ Plugin cho **Google Antigravity** (App, CLI, IDE) tích hợp model **`gpt-6.1-s
 
 ## Tính năng chính
 
-- **Skill `/xingchi-orchestrator` (Thin-Orchestrator — tối ưu token Antigravity)**:
-  - **XingChi đọc repo & viết plan `read-only`** (`ultra`, `--mode plan` JSON schema): `gpt-6.1-sol` tự khảo sát codebase và trả về bản kế hoạch chi tiết có cấu trúc (file & symbol, bước thực hiện, cờ rủi ro, lệnh test).
-  - **Antigravity duyệt plan & Mandatory Security Gate (cả trong prompt và trong code)**: Model chủ duyệt/chỉnh plan; tầng runtime `xingchi.py` chủ động quét lộ secret (`security_error`) và chặn `workdir` hệ thống/nhạy cảm khi bật quyền ghi; trên Windows **không tự động cấp `sandbox="full-access"`** cho tác vụ nhạy cảm/bảo mật.
-  - **XingChi code + tự test + review**: `gpt-6.1-sol` mặc định chạy ở mức suy nghĩ **`ultra`** (`reasoning_effort="ultra"` / `--effort ultra`, timeout `300`s, `overall_deadline` `540`s < trần MCP `600`s), dùng `--mode execute` + `allowed_files` + `persist_session` để tự sửa code, tự chạy test/lint và tái sử dụng phiên (`resume_session_id`) khi sửa lỗi nối tiếp; tự động trả kèm `_meta` (`changed_files`, `out_of_scope_files`, `git_diff_stat`) và lưu full log vào `runs/` nếu output quá dài. Sau đó gọi `xingchi_review` độc lập (`--mode review`, không dùng resume) cho Antigravity nghiệm thu gọn.
-  - **Tự kết nối lại & chống retry mù an toàn**: Tự retry khi gặp `transient_network_error` với exponential backoff + jitter và ping `/v1/models`; nếu phiên có quyền ghi đã sửa dở file trên ổ đĩa, dừng retry ngay (`partial_writes_detected: true`) để tránh ghi đè hỏng code.
+- **Skill `/xingchi-orchestrator` (Thin-Orchestrator — tối ưu token Antigravity & chạy song song đa agent)**:
+  - **Chạy song song đa agent XingChi (`xingchi_batch` / `xingchi.py batch`)**: Chạy đồng thời tối đa **8** agent XingChi (mặc định `4`, chỉnh qua `XINGCHI_MAX_CONCURRENCY` hoặc `max_concurrency`) để khảo sát nhiều module ở Phase 1, code các nhóm file tách biệt ở Phase 3, và review đa góc nhìn độc lập ở Phase 4.
+  - **Kiểm soát chính xác khi chạy song song**: Với các worker có quyền ghi trong cùng repo, bắt buộc khai báo `allowed_files` **không giao nhau** (code tự chặn trùng file hoặc thư mục cha/con trước khi chạy); dirty-workspace retry guard theo dõi đúng `watch_files` của từng worker và hậu kiểm toàn repo `out_of_scope_files`.
+  - **Bắt buộc XingChi tự kiểm thử kỹ trước khi bàn giao Antigravity**: Trước khi đưa plan cho Antigravity duyệt, XingChi phải kiểm chứng file/symbol/test nền thật trên đĩa; sau khi chạy song song sửa code, `xingchi_batch` tự chạy `verify_commands` (build + lint + test tích hợp, có chặn lệnh phá hủy) và các reviewer độc lập — chỉ bàn giao Antigravity duyệt chốt khi toàn bộ kiểm thử đã xanh.
+  - **Mandatory Security Gate (cả trong prompt và trong code)**: Quét lộ secret (`security_error`), chặn `workdir` hệ thống/nhạy cảm khi bật quyền ghi, chặn lệnh phá hủy trong `verify_commands`; trên Windows **không tự động cấp `sandbox="full-access"`** cho tác vụ nhạy cảm/bảo mật.
+  - **Tự kết nối lại, hạ bậc thông minh & chống retry mù an toàn**: Mặc định timeout `900`s (15 phút) mỗi lần thử `max`/`ultra`, `overall_deadline` `1680`s (28 phút < trần MCP `1800`s); nếu `ultra` bị timeout khi chưa sửa file và `/v1/models` vẫn sống sẽ tự hạ bậc `ultra -> max -> xhigh` (cấu hình qua `XINGCHI_TIMEOUT_FALLBACK_EFFORT`), bỏ qua retry vô ích khi thời gian còn lại ngắn hơn cửa sổ vừa timeout, và dừng retry ngay (`partial_writes_detected: true`) nếu file thuộc phạm vi ghi đã bị sửa dở.
 - **MCP Server (`xingchi_gpt`)**:
-  - `xingchi_ask`: Hỏi đáp, lập plan hoặc ủy quyền sửa code cho `gpt-6.1-sol` (`workdir`, `sandbox`, `reasoning_effort`, `response_mode`: `text` | `plan` | `execute` | `review`, `persist_session`, `resume_session_id`, `allowed_files`, `web_search`, `images`, `timeout`, `overall_deadline`, `max_output_chars`, `max_retries`).
+  - `xingchi_ask`: Hỏi đáp, lập plan hoặc ủy quyền sửa code cho `gpt-6.1-sol` (`workdir`, `sandbox`, `reasoning_effort`, `response_mode`, `persist_session`, `resume_session_id`, `allowed_files`, `web_search`, `images`, `timeout`, `overall_deadline`, `max_output_chars`, `max_retries`).
+  - `xingchi_batch`: Chạy song song 1–12 tác vụ XingChi (`max_concurrency`: `1..8`, mặc định `4`), ép `allowed_files` tách biệt khi ghi song song và hỗ trợ `verify_commands` kiểm thử tích hợp tự động sau batch.
   - `xingchi_review`: Review thay đổi Git độc lập (`--uncommitted`, `--base`, `--commit`, hỗ trợ `reasoning_effort`, `response_mode`: `text` | `review`, `timeout`, `overall_deadline`, `max_output_chars`, `max_retries`).
   - `xingchi_models`: Liệt kê model từ `GET /v1/models`.
 - **Skill `xingchi-api` & CLI `xingchi.py`**: Gọi trực tiếp từ terminal hoặc fallback khi không dùng MCP.
@@ -121,8 +123,11 @@ python ~/.gemini/config/plugins/xingchi/skills/xingchi-api/scripts/xingchi.py re
 | `XINGCHI_PLAN_EFFORT` | *(theo `DEFAULT_EFFORT`)* | Ghi đè effort riêng cho bước lập plan (`--mode plan`) |
 | `XINGCHI_EXEC_EFFORT` | *(theo `DEFAULT_EFFORT`)* | Ghi đè effort riêng cho bước thực thi (`--mode execute` / ghi file) |
 | `XINGCHI_REVIEW_EFFORT` | *(theo `DEFAULT_EFFORT`)* | Ghi đè effort riêng cho bước review (`xingchi_review` / `--mode review`) |
-| `XINGCHI_OVERALL_DEADLINE` | `540` | Tổng thời gian tối đa (giây) qua các lần retry |
+| `XINGCHI_DEEP_ATTEMPT_TIMEOUT` | `900` | Timeout mỗi lần thử (giây) cho mức `max`/`ultra` |
+| `XINGCHI_OVERALL_DEADLINE` | `1680` | Tổng thời gian tối đa (giây) qua các lần retry (dưới trần MCP `1800`s) |
+| `XINGCHI_TIMEOUT_FALLBACK_EFFORT` | `auto` | Hạ bậc effort sau timeout sạch khi `/v1/models` OK (`auto`: `ultra->max->xhigh`, hoặc chỉ định mức cụ thể / `none`) |
 | `XINGCHI_MAX_OUTPUT_CHARS` | `12000` | Cắt gọn output vượt ngưỡng ký tự và lưu bản đầy đủ vào `runs/` (`0` để tắt) |
+| `XINGCHI_MAX_CONCURRENCY` | `4` | Số agent XingChi chạy song song tối đa trong `xingchi_batch` (`1..8`) |
 | `XINGCHI_MAX_RETRIES` | `3` | Số lần tự retry khi rớt kết nối / 429 / 5xx |
 | `XINGCHI_RETRY_BASE_DELAY` | `1.5` | Độ trễ nền (giây) cho exponential backoff + jitter |
 | `XINGCHI_CODEX_HOME` | `~/.gemini/antigravity/plugin_data/xingchi/codex_home` | Thư mục `CODEX_HOME` tách biệt |

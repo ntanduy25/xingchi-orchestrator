@@ -22,14 +22,15 @@ python "$HOME\.gemini\config\plugins\xingchi\skills\xingchi-api\scripts\xingchi.
 
 When the `xingchi` plugin's MCP server is active, prefer calling its MCP tools directly via `call_mcp_tool`:
 
-- `xingchi_ask`: Send a prompt to `gpt-6.1-sol` (supports optional `workdir`, `sandbox` [`read-only` | `workspace-write` | `full-access`], `reasoning_effort` [`low` | `medium` | `high` | `xhigh` | `max` | `ultra`], `response_mode` [`text` | `plan` | `execute` | `review`], `persist_session`, `resume_session_id`, `allowed_files`, `web_search`, `images`, `timeout` [10–600s; defaults to 120s, or 300s for `max`/`ultra`], `overall_deadline` [30–580s; defaults to 540s], `max_output_chars` [defaults to 12000], and `max_retries`).
+- `xingchi_ask`: Send a prompt to `gpt-6.1-sol` (supports optional `workdir`, `sandbox` [`read-only` | `workspace-write` | `full-access`], `reasoning_effort` [`low` | `medium` | `high` | `xhigh` | `max` | `ultra`], `response_mode` [`text` | `plan` | `execute` | `review`], `persist_session`, `resume_session_id`, `allowed_files`, `web_search`, `images`, `timeout` [10–1500s; defaults to 120s, or 900s for `max`/`ultra`], `overall_deadline` [30–1740s; defaults to 1680s], `max_output_chars` [defaults to 12000], and `max_retries`).
+- `xingchi_batch`: Run 1–12 independent XingChi agents in parallel (`max_concurrency` 1–8, default 4) for multi-module exploration, disjoint writable implementation (enforces strictly non-overlapping `allowed_files`), or multi-angle independent reviews, with optional post-batch `verify_commands`.
 - `xingchi_review`: Review uncommitted changes, a branch diff (`base`), or a commit (`commit`) in a Git repository (also supports `reasoning_effort`, `response_mode` [`text` | `review`], `timeout`, `overall_deadline`, `max_output_chars`, and `max_retries`).
 - `xingchi_models`: List available models from `GET /v1/models`.
 
 Note on resilience, hard safety & error classification:
 
 - Hard Security Gate in `xingchi.py`: scans prompts for secret patterns (returning `security_error` before dispatch) and blocks writable sandboxes on root/home/system/credential directories.
-- Transient network/stream/rate-limit/5xx failures automatically retry (default up to 3 retries with exponential backoff + jitter + `/v1/models` reconnect ping), bounded by `overall_deadline` (`540`s) and aborted immediately if a writable run already modified files (`partial_writes_detected: true`).
+- Transient network/stream/rate-limit/5xx failures automatically retry (default up to 3 retries with exponential backoff + jitter + `/v1/models` reconnect ping), bounded by `overall_deadline` (`1680`s), automatically stepping `ultra` → `max` → `xhigh` after a clean timeout when `/v1/models` is healthy (`XINGCHI_TIMEOUT_FALLBACK_EFFORT`), and aborted immediately if a writable run already modified files (`partial_writes_detected: true`).
 - MCP failures return structured JSON with `error_type` (`security_error`, `transient_network_error`, `auth_error`, `config_error`, or `execution_error`), `retryable`, `attempts`, and `retries_exhausted`.
 
 ## Fallback CLI Usage (`scripts/xingchi.py`)

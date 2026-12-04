@@ -6,7 +6,7 @@
       "env": {
         "XINGCHI_CODEX_HOME": "${PLUGIN_DATA}/codex_home"
       },
-      "timeoutSeconds": 600
+      "timeoutSeconds": 1800
     }
   }
 }
